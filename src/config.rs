@@ -23,6 +23,10 @@ fn default_download_dir() -> PathBuf {
 pub struct Config {
     #[serde(default)]
     pub browser: Option<String>,
+    /// True once the user has explicitly allowed browser cookies or chosen
+    /// "public only" — the GUI shows the consent prompt only until a decision.
+    #[serde(default)]
+    pub cookies_decided: bool,
     #[serde(default = "default_volume")]
     pub volume: i32,
     #[serde(default)]
@@ -37,6 +41,7 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             browser: None,
+            cookies_decided: false,
             volume: default_volume(),
             shuffle: false,
             repeat: default_repeat(),
@@ -78,6 +83,7 @@ impl Config {
         if let Ok(spec) = std::env::var("YT_MUSIC_BROWSER") {
             if !spec.is_empty() {
                 let spec = spec.trim().to_string();
+                cfg.cookies_decided = true;
                 cfg.browser = if spec.eq_ignore_ascii_case("NONE") {
                     None
                 } else {

@@ -1,11 +1,16 @@
 [package]
 name = "yt-music"
-version = "0.3.0"
+version = "0.4.0"
 edition = "2021"
-description = "Lightweight terminal YouTube Music player (Rust TUI + mpv + yt-dlp)"
+description = "Lightweight YouTube Music player — modern GUI (egui) + terminal TUI, mpv + yt-dlp"
 license = "MIT"
 
+[features]
+default = ["gui"]
+gui = ["dep:eframe"]
+
 [dependencies]
+eframe = { version = "0.29", optional = true, default-features = false, features = ["default_fonts", "glow", "wayland", "x11"] }
 ratatui = "0.28"
 crossterm = "0.27"
 tokio = { version = "1", features = ["full"] }

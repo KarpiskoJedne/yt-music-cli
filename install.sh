@@ -38,6 +38,24 @@ if [ "${#missing[@]}" -gt 0 ]; then
   fi
 fi
 
+# --- build dependencies for the GUI (Wayland/X11 headers) ------------------
+echo "==> Installing GUI build dependencies (libxkbcommon + wayland headers)..."
+if command -v dnf >/dev/null 2>&1; then
+  sudo dnf install -y libxkbcommon-devel wayland-devel
+elif command -v apt-get >/dev/null 2>&1; then
+  sudo apt-get install -y libxkbcommon-dev libwayland-dev
+elif command -v pacman >/dev/null 2>&1; then
+  sudo pacman -Sy --noconfirm libxkbcommon wayland
+elif command -v zypper >/dev/null 2>&1; then
+  sudo zypper install -y libxkbcommon-devel wayland-devel
+elif command -v apk >/dev/null 2>&1; then
+  sudo apk add --no-cache libxkbcommon-dev wayland-dev
+elif command -v xbps-install >/dev/null 2>&1; then
+  sudo xbps-install -Sy libxkbcommon-devel wayland-devel
+else
+  echo "Warning: unknown distro — if the GUI build fails, install libxkbcommon + wayland development headers manually." >&2
+fi
+
 # --- Rust toolchain --------------------------------------------------------
 if ! command -v cargo >/dev/null 2>&1; then
   echo "==> Cargo not found — installing Rust via rustup (minimal profile)..."

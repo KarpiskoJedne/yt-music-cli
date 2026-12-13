@@ -1,5 +1,7 @@
 mod app;
 mod config;
+#[cfg(feature = "gui")]
+mod gui;
 mod music;
 mod player;
 mod tui;
@@ -24,9 +26,11 @@ use tui::draw;
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 fn print_usage() {
-    println!("yt-music {VERSION} — terminal YouTube Music player\n");
+    println!("yt-music {VERSION} — YouTube Music player (GUI + TUI)\n");
     println!("USAGE:");
-    println!("  yt-music                  start the TUI");
+    println!("  yt-music                  start the GUI (fallback: TUI without a display)");
+    println!("  yt-music gui              start the GUI");
+    println!("  yt-music tui              start the terminal TUI");
     println!("  yt-music search <query>   search and print results");
     println!("  yt-music play <query|URL> search first hit (or URL) and play via mpv");
     println!("  yt-music --help           this help");
@@ -51,7 +55,44 @@ fn main() -> Result<()> {
         }
         Some("search") => rt.block_on(cli_search(&args[1..].join(" "))),
         Some("play") => rt.block_on(cli_play(&args[1..].join(" "))),
-        _ => rt.block_on(run_tui()),
+        Some("tui" | "--tui") => rt.block_on(run_tui()),
+        Some("gui" | "--gui") => launch_gui(),
+        _ => launch_default(&rt),
+    }
+}
+
+fn has_display() -> bool {
+    ["WAYLAND_DISPLAY", "DISPLAY"]
+        .iter()
+        .any(|k| std::env::var(k).map(|v| !v.is_empty()).unwrap_or(false))
+}
+
+fn launch_default(rt: &Runtime) -> Result<()> {
+    #[cfg(feature = "gui")]
+    {
+        if has_display() {
+            return match gui::run(config::Config::load(), config::load_library()) {
+                Ok(()) => Ok(()),
+                Err(e) => {
+                    eprintln!("yt-music: GUI failed to start ({e:#}); falling back to TUI.");
+                    rt.block_on(run_tui())
+                }
+            };
+        }
+    }
+    rt.block_on(run_tui())
+}
+
+fn launch_gui() -> Result<()> {
+    #[cfg(feature = "gui")]
+    {
+        gui::run(config::Config::load(), config::load_library())
+    }
+    #[cfg(not(feature = "gui"))]
+    {
+        anyhow::bail!(
+            "this build has no GUI (built with --no-default-features); use `yt-music tui`"
+        )
     }
 }
 

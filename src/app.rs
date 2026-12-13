@@ -153,7 +153,7 @@ impl App {
         }
     }
 
-    fn save_lib(&self) {
+    pub fn save_lib(&self) {
         let _ = save_library(&self.library);
     }
 
@@ -196,7 +196,7 @@ impl App {
         }
     }
 
-    fn tracks_of(&self, view: View) -> Vec<Track> {
+    pub fn tracks_of(&self, view: View) -> Vec<Track> {
         match view {
             View::Search => self.search_results.clone(),
             View::Queue => self.queue.clone(),
@@ -211,7 +211,7 @@ impl App {
         }
     }
 
-    fn set_view(&mut self, view: View) {
+    pub fn set_view(&mut self, view: View) {
         self.view = view;
         self.selected = 0;
         if matches!(view, View::Browsers) {
@@ -219,7 +219,7 @@ impl App {
         }
     }
 
-    fn clamp_selected(&mut self) {
+    pub fn clamp_selected(&mut self) {
         let len = self.list_len();
         if len == 0 {
             self.selected = 0;
@@ -243,18 +243,17 @@ impl App {
         self.prompt_cursor = self.prompt_text.chars().count();
     }
 
-    fn start_search(&mut self, query: String) {
+    pub fn start_search(&mut self, query: String) {
         let browser = self.config.browser.clone();
         let label = format!("Searching: {query}");
         let status = format!("Searching YouTube for \"{query}\"...");
         let (tx, rx) = oneshot::channel();
         tokio::spawn(async move {
-            let _ = tx
-                .send(
-                    music::search(&query, browser.as_deref(), 20)
-                        .await
-                        .map_err(|e| format!("{e:#}")),
-                );
+            let _ = tx.send(
+                music::search(&query, browser.as_deref(), 20)
+                    .await
+                    .map_err(|e| format!("{e:#}")),
+            );
         });
         self.load_rx = Some(rx);
         self.search_label = label;
@@ -275,7 +274,7 @@ impl App {
         self.status = format!("Loading {label}...");
     }
 
-    fn start_liked(&mut self) {
+    pub fn start_liked(&mut self) {
         let browser = self.config.browser.clone();
         self.start_load_labelled("Liked Videos".to_string(), async move {
             music::load_liked(browser.as_deref())
@@ -284,7 +283,7 @@ impl App {
         });
     }
 
-    fn start_playlists_index(&mut self) {
+    pub fn start_playlists_index(&mut self) {
         let browser = self.config.browser.clone();
         self.start_load_labelled("Your YouTube playlists".to_string(), async move {
             music::load_playlist(music::PLAYLISTS_URL, browser.as_deref())
@@ -352,7 +351,7 @@ impl App {
         }
     }
 
-    fn ensure_lyrics(&mut self, track: &Track) {
+    pub fn ensure_lyrics(&mut self, track: &Track) {
         if self.lyrics_rx.is_some() && self.lyrics_for.as_deref() == Some(track.id.as_str()) {
             return;
         }
@@ -375,6 +374,15 @@ impl App {
         self.lyrics_rx = Some(rx);
         self.lyrics_for = Some(track_id);
         self.lyrics_state = LyricsState::Loading;
+    }
+
+    pub fn is_loading(&self) -> bool {
+        self.load_rx.is_some()
+    }
+
+    pub fn poll_channels(&mut self) {
+        self.poll_load();
+        self.poll_lyrics();
     }
 
     pub async fn refresh_playback(&mut self) {
@@ -413,7 +421,7 @@ impl App {
         Ok(())
     }
 
-    async fn play_list(&mut self, mut list: Vec<Track>, start: usize) {
+    pub async fn play_list(&mut self, mut list: Vec<Track>, start: usize) {
         if list.is_empty() {
             self.status = "Nothing to play.".to_string();
             return;
@@ -433,7 +441,7 @@ impl App {
         }
     }
 
-    async fn play_tracks_now(&mut self, start: usize) {
+    pub async fn play_tracks_now(&mut self, start: usize) {
         let tracks = self.queue.clone();
         let browser = self.config.browser.clone();
         let volume = self.config.volume;
@@ -463,7 +471,7 @@ impl App {
         }
     }
 
-    async fn play_selected(&mut self) {
+    pub async fn play_selected(&mut self) {
         match self.view {
             View::Playlists => {
                 if let Some(pl) = self.library.playlists.get(self.selected) {
