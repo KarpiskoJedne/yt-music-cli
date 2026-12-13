@@ -1,26 +1,29 @@
 #!/usr/bin/env bash
+# yt-music installer — build from GitHub source and install to ~/.local/bin
 set -euo pipefail
+export DEBIAN_FRONTEND=noninteractive
 
+REPO="KarpiskoJedne/yt-music-cli"
+BRANCH="${YT_MUSIC_BRANCH:-main}"
 INSTALL_DIR="$HOME/.local/bin"
-CONFIG_DIR="$HOME/.config/yt-music"
-REPO_RAW="https://raw.githubusercontent.com/KarpiskoJedne/yt-music-cli/main"
+TARBALL="https://github.com/${REPO}/archive/refs/heads/${BRANCH}.tar.gz"
 
-echo "==> yt-music (Rust TUI) installer"
-echo ""
+echo "==> yt-music installer"
+echo
 
-# Sprawdź zależności systemowe
+# --- system dependencies -------------------------------------------------
 missing=()
-command -v mpv >/dev/null 2>&1 || missing+=(mpv)
-command -v yt-dlp >/dev/null 2>&1 || missing+=(yt-dlp)
-command -v socat >/dev/null 2>&1 || missing+=(socat)
-command -v curl >/dev/null 2>&1 || missing+=(curl)
+for cmd in mpv yt-dlp curl; do
+  command -v "$cmd" >/dev/null 2>&1 || missing+=("$cmd")
+done
 
 if [ "${#missing[@]}" -gt 0 ]; then
   echo "Installing missing system packages: ${missing[*]}"
   if command -v dnf >/dev/null 2>&1; then
     sudo dnf install -y "${missing[@]}"
   elif command -v apt-get >/dev/null 2>&1; then
-    sudo apt-get update && sudo apt-get install -y "${missing[@]}"
+    sudo apt-get update
+    sudo apt-get install -y "${missing[@]}"
   elif command -v pacman >/dev/null 2>&1; then
     sudo pacman -Sy --noconfirm "${missing[@]}"
   elif command -v zypper >/dev/null 2>&1; then
@@ -30,51 +33,59 @@ if [ "${#missing[@]}" -gt 0 ]; then
   elif command -v xbps-install >/dev/null 2>&1; then
     sudo xbps-install -Sy "${missing[@]}"
   else
-    echo "Please install manually: ${missing[*]}" >&2
+    echo "Error: no supported package manager found. Install manually: ${missing[*]}" >&2
     exit 1
   fi
 fi
 
-mkdir -p "$INSTALL_DIR" "$CONFIG_DIR"
-
-# Pobierz skompilowaną binarię (jeśli dostępna) lub buduj ze źródeł
-if command -v cargo >/dev/null 2>&1; then
-  echo "==> Building from source with cargo..."
-  tmpdir=$(mktemp -d)
-  curl -fsSL "$REPO_RAW/Cargo.toml" -o "$tmpdir/Cargo.toml"
-  curl -fsSL "$REPO_RAW/src/main.rs" -o "$tmpdir/main.rs"
-  mkdir -p "$tmpdir/src"
-  for f in app config events player tui; do
-    curl -fsSL "$REPO_RAW/src/$f.rs" -o "$tmpdir/src/$f.rs"
-  done
-  cd "$tmpdir"
-  cargo build --release 2>/dev/null
-  cp "$tmpdir/target/release/yt-music" "$INSTALL_DIR/yt-music"
-  rm -rf "$tmpdir"
-else
-  echo "==> Downloading prebuilt binary..."
-  curl -fsSL "$REPO_RAW/target/release/yt-music" -o "$INSTALL_DIR/yt-music" 2>/dev/null || {
-    echo "Error: cargo not found and no prebuilt binary available. Install Rust first: https://rustup.rs/" >&2
-    exit 1
-  }
+# --- Rust toolchain --------------------------------------------------------
+if ! command -v cargo >/dev/null 2>&1; then
+  echo "==> Cargo not found — installing Rust via rustup (minimal profile)..."
+  tmp_init="$(mktemp)"
+  curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs -o "$tmp_init"
+  if [ -r /dev/tty ]; then
+    bash "$tmp_init" -y --profile minimal </dev/tty
+  else
+    bash "$tmp_init" -y --profile minimal </dev/null
+  fi
+  rm -f "$tmp_init"
+  export PATH="$HOME/.cargo/bin:$PATH"
 fi
+command -v cargo >/dev/null 2>&1 || { echo "Error: cargo still not found. Install Rust: https://rustup.rs/" >&2; exit 1; }
 
-chmod +x "$INSTALL_DIR/yt-music"
+# --- download sources, build, install -------------------------------------
+workdir="$(mktemp -d)"
+trap 'rm -rf "$workdir"' EXIT
 
-# Konfiguracja mpv (audio-only)
-cat > "$HOME/.config/mpv/mpv.conf" << 'EOF'
+echo "==> Downloading ${REPO}@${BRANCH}..."
+curl -fsSL "$TARBALL" -o "$workdir/repo.tar.gz"
+tar -xzf "$workdir/repo.tar.gz" -C "$workdir"
+src_dir="$workdir/yt-music-cli-${BRANCH}"
+[ -f "$src_dir/Cargo.toml" ] || { echo "Error: unexpected archive layout in $src_dir" >&2; exit 1; }
+
+echo "==> Building (release)..."
+(cd "$src_dir" && cargo build --release)
+
+mkdir -p "$INSTALL_DIR"
+install -Dm755 "$src_dir/target/release/yt-music" "$INSTALL_DIR/yt-music"
+
+# --- mpv config (only if missing — never clobber user settings) -----------
+mkdir -p "$HOME/.config/mpv" "$HOME/.config/yt-music"
+if [ ! -f "$HOME/.config/mpv/mpv.conf" ]; then
+  cat > "$HOME/.config/mpv/mpv.conf" <<'EOF'
 no-video
 ytdl-format=bestaudio*/best
 cache=yes
 demuxer-max-bytes=50M
-script-opts=ytdl_hook-ytdl_path=$HOME/.local/bin/yt-dlp
 msg-level=all=fatal,status=status
-term-playing-msg=\n  ▶ Playing: ${media-title}\n
 EOF
+  echo "==> Wrote default ~/.config/mpv/mpv.conf"
+fi
 
-echo ""
-echo "==> Installed yt-music to $INSTALL_DIR/yt-music"
-echo "    Make sure $INSTALL_DIR is in your PATH:"
-echo "      export PATH=\"$HOME/.local/bin:\$PATH\""
-echo ""
+echo
+echo "==> Installed: $INSTALL_DIR/yt-music"
+case ":$PATH:" in
+  *":$INSTALL_DIR:"*) ;;
+  *) echo "    Add to PATH: export PATH=\"$INSTALL_DIR:\$PATH\"" ;;
+esac
 echo "    Run: yt-music"

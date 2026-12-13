@@ -1,13 +1,22 @@
 [package]
 name = "yt-music"
-version = "0.1.0"
+version = "0.3.0"
 edition = "2021"
+description = "Lightweight terminal YouTube Music player (Rust TUI + mpv + yt-dlp)"
+license = "MIT"
 
 [dependencies]
 ratatui = "0.28"
 crossterm = "0.27"
 tokio = { version = "1", features = ["full"] }
 serde = { version = "1", features = ["derive"] }
+serde_json = "1"
 serde_yaml = "0.9"
 anyhow = "1"
 directories = "5"
+
+[profile.release]
+lto = true
+opt-level = 3
+strip = true
+codegen-units = 1
