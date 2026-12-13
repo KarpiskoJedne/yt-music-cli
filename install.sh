@@ -39,27 +39,32 @@ if [ "${#missing[@]}" -gt 0 ]; then
 fi
 
 # --- build dependencies for the GUI (Wayland/X11 headers) ------------------
-echo "==> Installing GUI build dependencies (libxkbcommon + wayland headers)..."
-if command -v dnf >/dev/null 2>&1; then
-  sudo dnf install -y libxkbcommon-devel wayland-devel
-elif command -v apt-get >/dev/null 2>&1; then
-  sudo apt-get install -y libxkbcommon-dev libwayland-dev
-elif command -v pacman >/dev/null 2>&1; then
-  sudo pacman -Sy --noconfirm libxkbcommon wayland
-elif command -v zypper >/dev/null 2>&1; then
-  sudo zypper install -y libxkbcommon-devel wayland-devel
-elif command -v apk >/dev/null 2>&1; then
-  sudo apk add --no-cache libxkbcommon-dev wayland-dev
-elif command -v xbps-install >/dev/null 2>&1; then
-  sudo xbps-install -Sy libxkbcommon-devel wayland-devel
+if pkg-config --exists xkbcommon wayland-client 2>/dev/null; then
+  echo "==> GUI build headers already present, skipping package install."
 else
-  echo "Warning: unknown distro — if the GUI build fails, install libxkbcommon + wayland development headers manually." >&2
+  echo "==> Installing GUI build dependencies (libxkbcommon + wayland headers)..."
+  if command -v dnf >/dev/null 2>&1; then
+    sudo dnf install -y libxkbcommon-devel wayland-devel
+  elif command -v apt-get >/dev/null 2>&1; then
+    sudo apt-get install -y libxkbcommon-dev libwayland-dev
+  elif command -v pacman >/dev/null 2>&1; then
+    sudo pacman -Sy --noconfirm libxkbcommon wayland
+  elif command -v zypper >/dev/null 2>&1; then
+    sudo zypper install -y libxkbcommon-devel wayland-devel
+  elif command -v apk >/dev/null 2>&1; then
+    sudo apk add --no-cache libxkbcommon-dev wayland-dev
+  elif command -v xbps-install >/dev/null 2>&1; then
+    sudo xbps-install -Sy libxkbcommon-devel wayland-devel
+  else
+    echo "Warning: unknown distro — if the GUI build fails, install libxkbcommon + wayland development headers manually." >&2
+  fi
 fi
 
 # --- Rust toolchain --------------------------------------------------------
 if ! command -v cargo >/dev/null 2>&1; then
   echo "==> Cargo not found — installing Rust via rustup (minimal profile)..."
-  tmp_init="$(mktemp)"
+  mkdir -p "$HOME/.cache"
+  tmp_init="$(mktemp -p "$HOME/.cache")"
   curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs -o "$tmp_init"
   if [ -r /dev/tty ]; then
     bash "$tmp_init" -y --profile minimal </dev/tty
@@ -72,7 +77,9 @@ fi
 command -v cargo >/dev/null 2>&1 || { echo "Error: cargo still not found. Install Rust: https://rustup.rs/" >&2; exit 1; }
 
 # --- download sources, build, install -------------------------------------
-workdir="$(mktemp -d)"
+# Build under ~/.cache, NOT /tmp (/tmp is often a small tmpfs with a user quota).
+mkdir -p "$HOME/.cache/yt-music-build"
+workdir="$(mktemp -d -p "$HOME/.cache/yt-music-build")"
 trap 'rm -rf "$workdir"' EXIT
 
 echo "==> Downloading ${REPO}@${BRANCH}..."
