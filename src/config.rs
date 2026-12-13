@@ -73,6 +73,10 @@ pub fn lyrics_cache_dir() -> PathBuf {
     config_dir().join("lyrics")
 }
 
+pub fn cache_dir() -> PathBuf {
+    config_dir().join("cache")
+}
+
 impl Config {
     pub fn load() -> Self {
         let path = config_path();

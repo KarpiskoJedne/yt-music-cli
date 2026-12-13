@@ -1,6 +1,6 @@
-use crate::types::Track;
 use anyhow::{Context, Result};
 use serde_json::{json, Value};
+use std::collections::HashMap;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -21,6 +21,7 @@ pub struct PlaybackStatus {
     pub paused: bool,
     pub volume: i32,
     pub muted: bool,
+    #[allow(dead_code)]
     pub playlist_pos: Option<i64>,
 }
 
@@ -31,21 +32,18 @@ pub struct Player {
 struct PlayerInner {
     process: Mutex<Option<Child>>,
     socket_path: String,
+    log_path: String,
 }
 
 impl Clone for Player {
     fn clone(&self) -> Self {
-        Self {
-            inner: Arc::clone(&self.inner),
-        }
+        Self { inner: Arc::clone(&self.inner) }
     }
 }
 
 impl std::fmt::Debug for Player {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Player")
-            .field("socket_path", &self.inner.socket_path)
-            .finish()
+        f.debug_struct("Player").field("socket_path", &self.inner.socket_path).finish()
     }
 }
 
@@ -53,79 +51,64 @@ impl Player {
     pub async fn new() -> Result<Self> {
         let user = std::env::var("USER").unwrap_or_else(|_| "user".into());
         let socket_path = format!("/tmp/yt-music-{user}-{}-mpv.sock", std::process::id());
+        let log_path = crate::config::config_dir()
+            .join("mpv.log")
+            .to_string_lossy()
+            .to_string();
         Ok(Self {
             inner: Arc::new(PlayerInner {
                 process: Mutex::new(None),
                 socket_path,
+                log_path,
             }),
         })
     }
 
-    pub async fn play_tracks(
-        &self,
-        tracks: &[Track],
-        start: usize,
-        browser: Option<&str>,
-        volume: i32,
-        repeat: &str,
-    ) -> Result<()> {
-        if tracks.is_empty() {
-            return Ok(());
-        }
+    /// Play a single (already downloaded) audio file with mpv.
+    pub async fn play_file(&self, path: &Path, volume: i32, repeat: &str) -> Result<()> {
         self.stop().await?;
+
+        if let Some(parent) = Path::new(&self.inner.log_path).parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let log_file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&self.inner.log_path)
+            .ok();
 
         let mut cmd = Command::new("mpv");
         cmd.arg("--no-video")
-            .arg("--ytdl-format=bestaudio*/best")
             .arg(format!("--input-ipc-server={}", self.inner.socket_path))
-            .arg(format!("--volume={volume}"))
-            .arg(format!("--playlist-start={start}"));
+            .arg(format!("--volume={volume}"));
         match repeat {
             "one" => {
                 cmd.arg("--loop-file=inf");
             }
-            "all" => {
-                cmd.arg("--loop-playlist=inf");
-            }
             _ => {}
         }
-        if let Some(spec) = browser {
-            if !spec.is_empty() {
-                cmd.arg(format!("--ytdl-raw-options=cookies-from-browser={spec}"));
-            }
-        }
-        for t in tracks {
-            cmd.arg(&t.url);
-        }
-        cmd.stdin(std::process::Stdio::null())
+        cmd.arg(path)
+            .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
             .kill_on_drop(true);
+        if let Some(f) = log_file {
+            cmd.stderr(std::process::Stdio::from(f));
+        } else {
+            cmd.stderr(std::process::Stdio::null());
+        }
 
         let child = cmd
             .spawn()
             .context("failed to start mpv (is mpv installed and on PATH?)")?;
         *self.inner.process.lock().await = Some(child);
 
-        // Wait briefly for the IPC socket to appear.
         for _ in 0..20 {
             if Path::new(&self.inner.socket_path).exists() {
                 break;
             }
-            tokio::time::sleep(Duration::from_millis(100)).await;
+            tokio::time::sleep(Duration::from_millis(50)).await;
         }
         Ok(())
-    }
-
-    pub async fn play_url(&self, url: &str, browser: Option<&str>, volume: i32) -> Result<()> {
-        let track = Track::new(
-            String::new(),
-            url.to_string(),
-            String::new(),
-            None,
-            url.to_string(),
-        );
-        self.play_tracks(&[track], 0, browser, volume, "off").await
     }
 
     pub async fn is_running(&self) -> bool {
@@ -165,19 +148,6 @@ impl Player {
         self.send(json!(["cycle", "pause"])).await
     }
 
-    pub async fn next(&self) -> Result<()> {
-        self.send(json!(["playlist-next"])).await
-    }
-
-    pub async fn prev(&self) -> Result<()> {
-        self.send(json!(["playlist-prev"])).await
-    }
-
-    pub async fn jump(&self, index: usize) -> Result<()> {
-        self.send(json!(["set_property", "playlist-pos", index]))
-            .await
-    }
-
     pub async fn seek(&self, delta_secs: i32) -> Result<()> {
         self.send(json!(["seek", delta_secs, "relative"])).await
     }
@@ -191,104 +161,86 @@ impl Player {
     }
 
     pub async fn set_repeat(&self, mode: &str) -> Result<()> {
-        let (file, list) = match mode {
-            "one" => ("inf", "no"),
-            "all" => ("no", "inf"),
-            _ => ("no", "no"),
-        };
-        self.send(json!(["set_property", "loop-file", file]))
-            .await?;
-        self.send(json!(["set_property", "loop-playlist", list]))
-            .await?;
+        let file = if matches!(mode, "one" | "all") { "inf" } else { "no" };
+        self.send(json!(["set_property", "loop-file", file])).await?;
         Ok(())
     }
 
+    /// Last non-empty line of the mpv log (for error reporting).
+    pub fn last_log_line(&self) -> String {
+        match std::fs::read_to_string(&self.inner.log_path) {
+            Ok(content) => content
+                .lines()
+                .rev()
+                .find(|l| !l.trim().is_empty())
+                .map(|l| l.trim().chars().take(220).collect())
+                .unwrap_or_default(),
+            Err(_) => String::new(),
+        }
+    }
+
+    /// Query all playback properties over a single IPC connection.
     pub async fn status(&self) -> Option<PlaybackStatus> {
         if !Path::new(&self.inner.socket_path).exists() {
             return None;
         }
-        let title = self
-            .get_property("media-title")
-            .await
-            .and_then(|v| v.as_str().map(|s| s.to_string()))
-            .unwrap_or_default();
-        let pos = self
-            .get_property("time-pos")
-            .await
-            .and_then(|v| v.as_f64())
-            .unwrap_or(0.0);
-        let dur = self
-            .get_property("duration")
-            .await
-            .and_then(|v| v.as_f64())
-            .unwrap_or(0.0);
-        let paused = self
-            .get_property("pause")
-            .await
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false);
-        let volume = self
-            .get_property("volume")
-            .await
-            .and_then(|v| v.as_f64())
-            .unwrap_or(0.0) as i32;
-        let muted = self
-            .get_property("mute")
-            .await
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false);
-        let playlist_pos = self
-            .get_property("playlist-pos")
-            .await
-            .and_then(|v| v.as_i64());
+        let props = ["media-title", "time-pos", "duration", "pause", "volume", "mute", "playlist-pos"];
+        let base = REQ_ID.fetch_add(props.len() as u64, Ordering::Relaxed);
+        let mut stream = UnixStream::connect(&self.inner.socket_path).await.ok()?;
+        let mut payload = String::new();
+        for (i, name) in props.iter().enumerate() {
+            payload.push_str(&format!(
+                "{}\n",
+                json!({ "command": ["get_property", name], "request_id": base + i as u64 })
+            ));
+        }
+        stream.write_all(payload.as_bytes()).await.ok()?;
+        let want: std::collections::HashSet<u64> = (0..props.len()).map(|i| base + i as u64).collect();
+        let mut got: HashMap<u64, Value> = HashMap::new();
+        let mut reader = BufReader::new(stream);
+        let mut buf = String::new();
+        let _ = tokio::time::timeout(Duration::from_millis(500), async {
+            loop {
+                buf.clear();
+                match reader.read_line(&mut buf).await {
+                    Ok(0) => break,
+                    Ok(_) => {
+                        if let Ok(v) = serde_json::from_str::<Value>(buf.trim()) {
+                            if let Some(id) = v.get("request_id").and_then(|r| r.as_u64()) {
+                                if want.contains(&id) {
+                                    if let Some(data) = v.get("data").cloned() {
+                                        got.insert(id, data);
+                                    }
+                                    if got.len() >= want.len() {
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+        })
+        .await;
+        let get = |idx: usize| got.get(&(base + idx as u64));
         Some(PlaybackStatus {
-            title,
-            pos_secs: pos,
-            duration_secs: dur,
-            paused,
-            volume,
-            muted,
-            playlist_pos,
+            title: get(0).and_then(|v| v.as_str()).unwrap_or_default().to_string(),
+            pos_secs: get(1).and_then(|v| v.as_f64()).unwrap_or(0.0),
+            duration_secs: get(2).and_then(|v| v.as_f64()).unwrap_or(0.0),
+            paused: get(3).and_then(|v| v.as_bool()).unwrap_or(false),
+            volume: get(4).and_then(|v| v.as_f64()).unwrap_or(0.0) as i32,
+            muted: get(5).and_then(|v| v.as_bool()).unwrap_or(false),
+            playlist_pos: get(6).and_then(|v| v.as_i64()),
         })
     }
 
     async fn send(&self, command: Value) -> Result<()> {
-        let stream = UnixStream::connect(&self.inner.socket_path).await;
-        if let Ok(mut stream) = stream {
+        if let Ok(mut stream) = UnixStream::connect(&self.inner.socket_path).await {
             let line = format!("{}\n", json!({ "command": command }));
             let _ = stream.write_all(line.as_bytes()).await;
             let _ = stream.shutdown().await;
         }
         Ok(())
-    }
-
-    async fn get_property(&self, name: &str) -> Option<Value> {
-        let req_id = REQ_ID.fetch_add(1, Ordering::Relaxed);
-        let mut stream = UnixStream::connect(&self.inner.socket_path).await.ok()?;
-        let line = format!(
-            "{}\n",
-            json!({ "command": ["get_property", name], "request_id": req_id })
-        );
-        stream.write_all(line.as_bytes()).await.ok()?;
-        let mut reader = BufReader::new(stream);
-        let mut buf = String::new();
-        let read = tokio::time::timeout(Duration::from_millis(300), async {
-            loop {
-                buf.clear();
-                match reader.read_line(&mut buf).await {
-                    Ok(0) => return None,
-                    Ok(_) => {
-                        if let Ok(v) = serde_json::from_str::<Value>(buf.trim()) {
-                            if v.get("request_id").and_then(|r| r.as_u64()) == Some(req_id) {
-                                return v.get("data").cloned();
-                            }
-                        }
-                    }
-                    Err(_) => return None,
-                }
-            }
-        })
-        .await;
-        read.ok().flatten()
     }
 }

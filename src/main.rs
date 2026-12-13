@@ -6,6 +6,7 @@ mod music;
 mod player;
 mod tui;
 mod types;
+mod youtube;
 
 use anyhow::Result;
 use crossterm::event::{self, Event};
@@ -33,6 +34,9 @@ fn print_usage() {
     println!("  yt-music tui              start the terminal TUI");
     println!("  yt-music search <query>   search and print results");
     println!("  yt-music play <query|URL> search first hit (or URL) and play via mpv");
+    println!("  yt-music yt-create <name> create a private YouTube playlist (needs browser cookies)");
+    println!("  yt-music yt-list          list your YouTube playlists");
+    println!("  yt-music yt-sync <name>   create/update the YouTube playlist from a local playlist");
     println!("  yt-music --help           this help");
     println!("  yt-music --version        version\n");
     println!("ENV:");
@@ -55,6 +59,10 @@ fn main() -> Result<()> {
         }
         Some("search") => rt.block_on(cli_search(&args[1..].join(" "))),
         Some("play") => rt.block_on(cli_play(&args[1..].join(" "))),
+        Some("yt-create") => rt.block_on(cli_yt_create(&args[1..].join(" "))),
+        Some("yt-list") => rt.block_on(cli_yt_list()),
+        Some("yt-signin") => rt.block_on(cli_yt_signin()),
+        Some("yt-sync") => rt.block_on(cli_yt_sync(&args[1..].join(" "))),
         Some("tui" | "--tui") => rt.block_on(run_tui()),
         Some("gui" | "--gui") => launch_gui(),
         _ => launch_default(&rt),
@@ -128,22 +136,103 @@ async fn cli_play(query: &str) -> Result<()> {
     require_query(query)?;
     let cfg = config::Config::load();
     let player = Player::new().await?;
-    let url = if query.starts_with("http://") || query.starts_with("https://") {
-        query.to_string()
-    } else {
-        let tracks = music::search(query, cfg.browser.as_deref(), 1).await?;
-        let first = tracks
+    let track = if query.starts_with("http://") || query.starts_with("https://") {
+        let tracks = music::load_playlist(query, cfg.browser.as_deref()).await?;
+        tracks
             .into_iter()
             .next()
-            .ok_or_else(|| anyhow::anyhow!("No results for: {query}"))?;
-        eprintln!("Playing: {} — {}", first.title, first.uploader);
-        first.url
+            .ok_or_else(|| anyhow::anyhow!("No playable track at this URL"))?
+    } else {
+        let tracks = music::search(query, cfg.browser.as_deref(), 1).await?;
+        tracks
+            .into_iter()
+            .next()
+            .ok_or_else(|| anyhow::anyhow!("No results for: {query}"))?
     };
-    player
-        .play_url(&url, cfg.browser.as_deref(), cfg.volume)
-        .await?;
+    eprintln!("Downloading: {} — {}", track.title, track.uploader);
+    let cache = config::cache_dir();
+    let (tx, mut rx) = tokio::sync::mpsc::channel(32);
+    let t2 = track.clone();
+    let cache2 = cache.clone();
+    let browser = cfg.browser.clone();
+    let handle = tokio::spawn(async move {
+        music::download_track(&t2, &cache2, browser.as_deref(), tx).await;
+    });
+    let mut path_opt = None;
+    while let Some(ev) = rx.recv().await {
+        match ev {
+            music::DownloadEvent::Progress(p) => eprint!("\rDownloaded {p}%   "),
+            music::DownloadEvent::Done(Ok(path)) => {
+                path_opt = Some(path);
+                break;
+            }
+            music::DownloadEvent::Done(Err(e)) => anyhow::bail!("{e}"),
+        }
+    }
+    let _ = handle.await;
+    let path = path_opt.ok_or_else(|| anyhow::anyhow!("Download did not produce a file"))?;
+    eprintln!("\nPlaying: {} — {}", track.title, track.uploader);
+    player.play_file(&path, cfg.volume, "off").await?;
     eprintln!("Press Ctrl+C to stop.");
     player.wait_exit().await;
+    Ok(())
+}
+
+async fn yt_browser_spec() -> Result<String> {
+    let cfg = config::Config::load();
+    cfg.browser
+        .clone()
+        .ok_or_else(|| anyhow::anyhow!("No browser cookie source configured. Run the GUI once and allow cookies (or set YT_MUSIC_BROWSER)."))
+}
+
+async fn cli_yt_create(title: &str) -> Result<()> {
+    require_query(title)?;
+    let spec = yt_browser_spec().await?;
+    let id = youtube::create_playlist(&spec, title.trim()).await?;
+    println!("Created YouTube playlist: {title}\nPlaylist ID: {id}");
+    Ok(())
+}
+
+async fn cli_yt_signin() -> Result<()> {
+    let (tx, mut rx) = tokio::sync::mpsc::channel(32);
+    let handle = tokio::spawn(youtube::sign_in_oauth_stream(tx));
+    while let Some(line) = rx.recv().await {
+        println!("{line}");
+    }
+    match handle.await {
+        Ok(Ok(())) => {
+            println!("Signed in to YouTube.");
+            Ok(())
+        }
+        Ok(Err(e)) => Err(e),
+        Err(e) => Err(anyhow::anyhow!("{e}")),
+    }
+}
+
+async fn cli_yt_list() -> Result<()> {
+    let spec = yt_browser_spec().await?;
+    let pls = youtube::list_playlists(&spec).await?;
+    if pls.is_empty() {
+        println!("No YouTube playlists found.");
+    }
+    for (id, title) in pls {
+        println!("{title}  [{id}]");
+    }
+    Ok(())
+}
+
+async fn cli_yt_sync(name: &str) -> Result<()> {
+    require_query(name)?;
+    let spec = yt_browser_spec().await?;
+    let lib = config::load_library();
+    let name = name.trim();
+    let pl = lib
+        .playlists
+        .iter()
+        .find(|p| p.name.eq_ignore_ascii_case(name))
+        .ok_or_else(|| anyhow::anyhow!("Local playlist '{name}' not found"))?;
+    let msg = youtube::sync_local_to_youtube(&spec, &pl.name, &pl.tracks).await?;
+    println!("{msg}");
     Ok(())
 }
 

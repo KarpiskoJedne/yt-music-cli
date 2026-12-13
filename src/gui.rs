@@ -6,6 +6,7 @@ use crate::types::{fmt_clock, Library, Track};
 use anyhow::Result;
 use eframe::egui;
 use egui::{Align, Color32, FontId, Layout, RichText, Slider, Ui};
+use std::collections::HashMap;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const ACCENT: Color32 = Color32::from_rgb(255, 77, 79);
@@ -19,6 +20,68 @@ const BORDER: Color32 = Color32::from_rgb(38, 38, 52);
 const TEXT: Color32 = Color32::from_rgb(235, 235, 242);
 const TEXT_DIM: Color32 = Color32::from_rgb(158, 158, 172);
 const GREEN: Color32 = Color32::from_rgb(74, 222, 128);
+
+const SVG_SEARCH: &str = include_str!("../assets/icons/search.svg");
+const SVG_LIST: &str = include_str!("../assets/icons/list.svg");
+const SVG_HEART: &str = include_str!("../assets/icons/heart.svg");
+const SVG_MUSIC: &str = include_str!("../assets/icons/music.svg");
+const SVG_HISTORY: &str = include_str!("../assets/icons/history.svg");
+const SVG_PLAY: &str = include_str!("../assets/icons/play.svg");
+const SVG_PAUSE: &str = include_str!("../assets/icons/pause.svg");
+const SVG_PREV: &str = include_str!("../assets/icons/prev.svg");
+const SVG_NEXT: &str = include_str!("../assets/icons/next.svg");
+const SVG_SHUFFLE: &str = include_str!("../assets/icons/shuffle.svg");
+const SVG_REPEAT: &str = include_str!("../assets/icons/repeat.svg");
+const SVG_VOLUME: &str = include_str!("../assets/icons/volume.svg");
+const SVG_MIC: &str = include_str!("../assets/icons/mic.svg");
+const SVG_SETTINGS: &str = include_str!("../assets/icons/settings.svg");
+const SVG_COOKIE: &str = include_str!("../assets/icons/cookie.svg");
+const SVG_CHEVRON_LEFT: &str = include_str!("../assets/icons/chevron-left.svg");
+const SVG_PLUS: &str = include_str!("../assets/icons/plus.svg");
+const SVG_X: &str = include_str!("../assets/icons/x.svg");
+const SVG_CHECK: &str = include_str!("../assets/icons/check.svg");
+const SVG_LOGO: &str = include_str!("../assets/icons/logo.svg");
+const SVG_HERO: &str = include_str!("../assets/banners/hero.svg");
+const SVG_EMPTY: &str = include_str!("../assets/banners/empty.svg");
+
+fn rasterize_svg(svg: &str, out_w: u32, out_h: u32, color: Option<Color32>) -> egui::ColorImage {
+    let src = match color {
+        Some(c) => svg.replace(
+            "currentColor",
+            &format!("#{:02X}{:02X}{:02X}", c.r(), c.g(), c.b()),
+        ),
+        None => svg.to_string(),
+    };
+    let tree = usvg::Tree::from_str(&src, &usvg::Options::default()).expect("invalid SVG asset");
+    let mut pixmap = tiny_skia::Pixmap::new(out_w, out_h).expect("pixmap");
+    let tree_size = tree.size();
+    let scale = (out_w as f32 / tree_size.width()).min(out_h as f32 / tree_size.height());
+    resvg::render(
+        &tree,
+        tiny_skia::Transform::from_scale(scale, scale),
+        &mut pixmap.as_mut(),
+    );
+    let pixels = pixmap
+        .data()
+        .chunks_exact(4)
+        .map(|px| Color32::from_rgba_premultiplied(px[0], px[1], px[2], px[3]))
+        .collect();
+    egui::ColorImage {
+        size: [out_w as usize, out_h as usize],
+        pixels,
+    }
+}
+
+fn sized_image(tex: &egui::TextureHandle, display: f32) -> egui::Image<'static> {
+    egui::Image::new(egui::load::SizedTexture::new(
+        tex.id(),
+        egui::vec2(display, display),
+    ))
+}
+
+fn sized_image_wh(tex: &egui::TextureHandle, w: f32, h: f32) -> egui::Image<'static> {
+    egui::Image::new(egui::load::SizedTexture::new(tex.id(), egui::vec2(w, h)))
+}
 
 fn shuffle_vec<T>(v: &mut Vec<T>) {
     if v.len() < 2 {
@@ -56,18 +119,6 @@ fn palette_for(track: &Track) -> Color32 {
     Color32::from_rgb(r, g, b)
 }
 
-fn corner_inset(y: f32, top: f32, bottom: f32, r: f32) -> f32 {
-    if y < top + r {
-        let d = (top + r) - y;
-        r - (r * r - d * d).max(0.0).sqrt()
-    } else if y > bottom - r {
-        let d = y - (bottom - r);
-        r - (r * r - d * d).max(0.0).sqrt()
-    } else {
-        0.0
-    }
-}
-
 fn lerp_color(a: Color32, b: Color32, t: f32) -> Color32 {
     let l = |x: u8, y: u8| (x as f32 + (y as f32 - x as f32) * t).round() as u8;
     Color32::from_rgb(l(a.r(), b.r()), l(a.g(), b.g()), l(a.b(), b.b()))
@@ -75,7 +126,7 @@ fn lerp_color(a: Color32, b: Color32, t: f32) -> Color32 {
 
 /// Modern artwork tile: solid palette color, gloss highlight on top,
 /// soft shade at the bottom and a music glyph in the middle.
-fn draw_art_tile(ui: &mut Ui, size: f32, base: Color32, glyph: &str) {
+fn draw_art_tile(ui: &mut Ui, size: f32, base: Color32, tex: &egui::TextureHandle) {
     let (rect, _) = ui.allocate_exact_size(egui::vec2(size, size), egui::Sense::hover());
     let radius = size * 0.28;
     let painter = ui.painter();
@@ -102,31 +153,12 @@ fn draw_art_tile(ui: &mut Ui, size: f32, base: Color32, glyph: &str) {
         },
         lerp_color(base, Color32::BLACK, 0.22),
     );
-    painter.text(
-        rect.center(),
-        egui::Align2::CENTER_CENTER,
-        glyph,
-        FontId::proportional(size * 0.46),
+    painter.image(
+        tex.id(),
+        rect.shrink(size * 0.24),
+        egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
         Color32::WHITE,
     );
-}
-
-fn draw_cookie_icon(ui: &mut Ui) {
-    let (rect, _) = ui.allocate_exact_size(egui::vec2(46.0, 46.0), egui::Sense::hover());
-    let painter = ui.painter();
-    let c = rect.center();
-    painter.circle_filled(c, 19.0, Color32::from_rgb(217, 164, 65));
-    painter.circle_filled(c, 19.0, Color32::TRANSPARENT);
-    let dot = Color32::from_rgb(122, 82, 26);
-    for (dx, dy, r) in [
-        (-7.0, -6.0, 3.0),
-        (6.0, -9.0, 2.4),
-        (8.0, 5.0, 3.0),
-        (-5.0, 8.0, 2.4),
-        (0.0, 1.0, 2.0),
-    ] {
-        painter.circle_filled(egui::pos2(c.x + dx, c.y + dy), r, dot);
-    }
 }
 
 fn draw_eq_bars(ui: &mut Ui, playing: bool) {
@@ -172,6 +204,16 @@ pub struct GuiApp {
     seek_drag: Option<f64>,
     lyrics_scrolled_for: Option<String>,
     hero_rect: Option<egui::Rect>,
+    show_yt_create: bool,
+    show_yt_chooser: bool,
+    yt_create_text: String,
+    tex_cache: HashMap<String, egui::TextureHandle>,
+    note_tex: egui::TextureHandle,
+    logo_tex: egui::TextureHandle,
+    cookie_tex: egui::TextureHandle,
+    banner_tex: Option<egui::TextureHandle>,
+    empty_tex: Option<egui::TextureHandle>,
+    url_text: String,
 }
 
 impl GuiApp {
@@ -187,6 +229,22 @@ impl GuiApp {
         let mut app = App::new(config, library, player);
         app.status = "Welcome to yt-music. Search for a song to start.".to_string();
         app.search_label = "Type a query above and press Enter".to_string();
+        let ctx = _cc.egui_ctx.clone();
+        let note_tex = ctx.load_texture(
+            "icon-music",
+            rasterize_svg(SVG_MUSIC, 96, 96, Some(Color32::WHITE)),
+            egui::TextureOptions::LINEAR,
+        );
+        let logo_tex = ctx.load_texture(
+            "app-logo",
+            rasterize_svg(SVG_LOGO, 256, 256, None),
+            egui::TextureOptions::LINEAR,
+        );
+        let cookie_tex = ctx.load_texture(
+            "icon-cookie",
+            rasterize_svg(SVG_COOKIE, 128, 128, Some(Color32::from_rgb(227, 169, 62))),
+            egui::TextureOptions::LINEAR,
+        );
         let detected_browsers = detect_browsers();
         Self {
             rt,
@@ -204,6 +262,16 @@ impl GuiApp {
             seek_drag: None,
             lyrics_scrolled_for: None,
             hero_rect: None,
+            show_yt_create: false,
+            show_yt_chooser: false,
+            yt_create_text: String::new(),
+            tex_cache: HashMap::new(),
+            note_tex,
+            logo_tex,
+            cookie_tex,
+            banner_tex: None,
+            empty_tex: None,
+            url_text: String::new(),
         }
     }
 
@@ -284,7 +352,8 @@ impl GuiApp {
     }
 
     fn poll(&mut self) {
-        self.app.poll_channels();
+        let h = self.handle.clone();
+        h.block_on(self.app.poll_channels());
         if self.last_poll.elapsed() >= Duration::from_millis(500) {
             self.last_poll = Instant::now();
             let h = self.handle.clone();
@@ -310,12 +379,12 @@ impl GuiApp {
             self.toggle_pause();
         }
         if pressed.1 && self.app.is_playing {
-            let p = self.app.player.clone();
-            self.spawn_cmd(async move { p.next().await });
+            let h = self.handle.clone();
+                        h.block_on(self.app.next_track());
         }
         if pressed.2 && self.app.is_playing {
-            let p = self.app.player.clone();
-            self.spawn_cmd(async move { p.prev().await });
+            let h = self.handle.clone();
+                        h.block_on(self.app.prev_track());
         }
         if pressed.3 {
             self.toggle_lyrics();
@@ -326,6 +395,95 @@ impl GuiApp {
                 self.app.save_lib();
             }
         }
+    }
+
+    fn icon_texture(
+        &mut self,
+        ctx: &egui::Context,
+        key: &str,
+        svg: &str,
+        color: Color32,
+    ) -> egui::TextureHandle {
+        let cache_key = format!(
+            "{key}-{:02x}{:02x}{:02x}",
+            color.r(),
+            color.g(),
+            color.b()
+        );
+        if let Some(t) = self.tex_cache.get(&cache_key) {
+            return t.clone();
+        }
+        let tex = ctx.load_texture(
+            format!("icon-{cache_key}"),
+            rasterize_svg(svg, 72, 72, Some(color)),
+            egui::TextureOptions::LINEAR,
+        );
+        self.tex_cache.insert(cache_key, tex.clone());
+        tex
+    }
+
+    fn icon_image(&mut self, ui: &mut Ui, key: &str, svg: &str, color: Color32, display: f32) {
+        let ctx = ui.ctx().clone();
+        let tex = self.icon_texture(&ctx, key, svg, color);
+        ui.add(sized_image(&tex, display));
+    }
+
+    fn icon_button(
+        &mut self,
+        ui: &mut Ui,
+        key: &str,
+        svg: &str,
+        color: Color32,
+        fill: Color32,
+        display: f32,
+        pad_x: f32,
+    ) -> bool {
+        let resp = egui::Frame::none()
+            .fill(fill)
+            .rounding(egui::Rounding::same(999.0))
+            .inner_margin(egui::Margin::symmetric(pad_x, 7.0))
+            .show(ui, |ui| {
+                let ctx = ui.ctx().clone();
+                let tex = self.icon_texture(&ctx, key, svg, color);
+                ui.add(sized_image(&tex, display));
+            });
+        let rect = resp.response.rect;
+        ui.put(rect, egui::Button::new("").frame(false).min_size(rect.size()))
+            .clicked()
+    }
+
+    fn icon_text_button(
+        &mut self,
+        ui: &mut Ui,
+        key: &str,
+        svg: &str,
+        icon_color: Color32,
+        label: &str,
+        fill: Color32,
+        text_color: Color32,
+    ) -> bool {
+        let resp = egui::Frame::none()
+            .fill(fill)
+            .rounding(egui::Rounding::same(999.0))
+            .inner_margin(egui::Margin::symmetric(13.0, 6.0))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    let ctx = ui.ctx().clone();
+                    let tex = self.icon_texture(&ctx, key, svg, icon_color);
+                    ui.add(sized_image(&tex, 14.0));
+                    ui.add_space(2.0);
+                    ui.label(RichText::new(label).size(13.5).color(text_color));
+                });
+            });
+        let rect = resp.response.rect;
+        ui.put(rect, egui::Button::new("").frame(false).min_size(rect.size()))
+            .clicked()
+    }
+
+    fn with_rt<F: FnOnce(&mut App)>(&mut self, f: F) {
+        let h = self.handle.clone();
+        let _g = h.enter();
+        f(&mut self.app);
     }
 
     fn draw_consent_card(&mut self, ui: &mut Ui) {
@@ -344,7 +502,7 @@ impl GuiApp {
             .inner_margin(egui::Margin::same(18.0))
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    draw_cookie_icon(ui);
+                    ui.add(sized_image(&self.cookie_tex, 46.0));
                     ui.add_space(6.0);
                     ui.vertical(|ui| {
                         ui.label(RichText::new("Browser cookies — your choice").strong().size(16.0).color(TEXT));
@@ -389,14 +547,14 @@ impl GuiApp {
             .show(ctx, |ui| {
                 ui.label(RichText::new("LIBRARY").color(TEXT_DIM).size(11.0).strong());
                 ui.add_space(8.0);
-                let nav: [(View, &str, &str); 5] = [
-                    (View::Search, "🔍", "Search"),
-                    (View::Queue, "☰", "Queue"),
-                    (View::Favorites, "♥", "Favorites"),
-                    (View::Playlists, "♪", "Playlists"),
-                    (View::History, "↺", "History"),
+                let nav: [(View, &str, &str, &str); 5] = [
+                    (View::Search, "search", SVG_SEARCH, "Search"),
+                    (View::Queue, "list", SVG_LIST, "Queue"),
+                    (View::Favorites, "heart", SVG_HEART, "Favorites"),
+                    (View::Playlists, "music", SVG_MUSIC, "Playlists"),
+                    (View::History, "history", SVG_HISTORY, "History"),
                 ];
-                for (view, icon, label) in nav {
+                for (view, icon_key, icon_svg, label) in nav {
                     let count = match view {
                         View::Search => self.app.search_results.len(),
                         View::Queue => self.app.queue.len(),
@@ -407,20 +565,39 @@ impl GuiApp {
                     };
                     let active = self.app.view == view
                         || (view == View::Playlists && self.app.view == View::PlaylistTracks);
-                    let text = if count > 0 {
-                        format!("{icon}   {label}    {count}")
-                    } else {
-                        format!("{icon}   {label}")
-                    };
+                    let fill = if active { ACCENT } else { Color32::TRANSPARENT };
+                    let icon_color = if active { Color32::WHITE } else { TEXT };
+                    let resp = egui::Frame::none()
+                        .fill(fill)
+                        .rounding(egui::Rounding::same(999.0))
+                        .inner_margin(egui::Margin::symmetric(12.0, 7.0))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                let ctx = ui.ctx().clone();
+                                let tex = self.icon_texture(&ctx, icon_key, icon_svg, icon_color);
+                                ui.add(sized_image(&tex, 16.0));
+                                ui.add_space(2.0);
+                                ui.label(
+                                    RichText::new(label).size(14.5).strong().color(if active {
+                                        Color32::WHITE
+                                    } else {
+                                        TEXT
+                                    }),
+                                );
+                                if count > 0 {
+                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                        ui.label(
+                                            RichText::new(count.to_string()).size(12.0).color(
+                                                if active { Color32::WHITE } else { TEXT_DIM },
+                                            ),
+                                        );
+                                    });
+                                }
+                            });
+                        });
+                    let rect = resp.response.rect;
                     if ui
-                        .selectable_label(
-                            active,
-                            RichText::new(text).size(14.5).color(if active {
-                                Color32::WHITE
-                            } else {
-                                TEXT
-                            }),
-                        )
+                        .put(rect, egui::Button::new("").frame(false).min_size(rect.size()))
                         .clicked()
                     {
                         self.app.set_view(view);
@@ -453,23 +630,35 @@ impl GuiApp {
                         } else {
                             Color32::TRANSPARENT
                         };
-                        egui::Frame::none()
+                        let pl_resp = egui::Frame::none()
                             .fill(fill)
                             .rounding(egui::Rounding::same(999.0))
                             .inner_margin(egui::Margin::symmetric(12.0, 6.0))
                             .show(ui, |ui| {
-                                if ui
-                                    .selectable_label(
-                                        active,
-                                        RichText::new(format!("♪  {name}")).size(13.5),
-                                    )
-                                    .clicked()
-                                {
-                                    open_idx = Some(i);
-                                }
+                                ui.horizontal(|ui| {
+                                    let ctx = ui.ctx().clone();
+                                    let tex = self.icon_texture(
+                                        &ctx,
+                                        "music",
+                                        SVG_MUSIC,
+                                        if active { ACCENT_LIGHT } else { TEXT_DIM },
+                                    );
+                                    ui.add(sized_image(&tex, 14.0));
+                                    ui.add_space(2.0);
+                                    ui.label(
+                                        RichText::new(name.clone()).size(13.5).color(TEXT),
+                                    );
+                                });
                             });
+                        let rect = pl_resp.response.rect;
+                        if ui
+                            .put(rect, egui::Button::new("").frame(false).min_size(rect.size()))
+                            .clicked()
+                        {
+                            open_idx = Some(i);
+                        }
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if ui.small_button("✕").clicked() {
+                            if self.icon_button(ui, "x", SVG_X, TEXT_DIM, PANEL_LIGHT, 11.0, 6.0) {
                                 delete_idx = Some(i);
                             }
                         });
@@ -493,7 +682,7 @@ impl GuiApp {
                     self.app.selected_playlist = Some(i);
                     self.app.set_view(View::PlaylistTracks);
                 }
-                if ghost_button(ui, RichText::new("+  New playlist").size(13.0)).clicked() {
+                if self.icon_text_button(ui, "plus", SVG_PLUS, TEXT, "New playlist", PANEL_LIGHT, TEXT) {
                     self.new_playlist_text.clear();
                     self.show_new_playlist = true;
                 }
@@ -503,16 +692,33 @@ impl GuiApp {
                 ui.add_space(8.0);
                 ui.label(RichText::new("COOKIES").color(TEXT_DIM).size(11.0).strong());
                 ui.add_space(4.0);
-                let browser_label = self
-                    .app
-                    .config
-                    .browser
-                    .clone()
-                    .unwrap_or_else(|| "public only".to_string());
+                let browser_label = match &self.app.config.browser {
+                    None => "public only".to_string(),
+                    Some(spec) => match spec.strip_prefix("chromium:") {
+                        Some(path) => {
+                            let profile = path.rsplit('/').next().unwrap_or("profile");
+                            if path.contains("net.imput.helium") {
+                                format!("Helium \u{00B7} {profile}")
+                            } else {
+                                format!("Chromium \u{00B7} {profile}")
+                            }
+                        }
+                        None => spec.clone(),
+                    },
+                };
                 ui.label(RichText::new(browser_label).size(13.0).color(TEXT_DIM));
                 ui.add_space(4.0);
-                if ghost_button(ui, RichText::new("⚙  Settings").size(13.0)).clicked() {
+                if self.icon_text_button(ui, "settings", SVG_SETTINGS, TEXT, "Settings", PANEL_LIGHT, TEXT) {
                     self.show_settings = true;
+                }
+                ui.add_space(14.0);
+                ui.label(RichText::new("YOUTUBE").color(TEXT_DIM).size(11.0).strong());
+                ui.add_space(4.0);
+                if self.icon_text_button(ui, "list", SVG_LIST, TEXT, "Your playlists", PANEL_LIGHT, TEXT) {
+                    self.with_rt(|app| app.yt_list_playlists());
+                }
+                if self.icon_text_button(ui, "check", SVG_CHECK, GREEN, "Sign in to YouTube", PANEL_LIGHT, TEXT) {
+                    self.with_rt(|app| app.yt_sign_in());
                 }
                 ui.with_layout(Layout::bottom_up(Align::LEFT), |ui| {
                     ui.label(
@@ -551,7 +757,7 @@ impl GuiApp {
         } else {
             Color32::TRANSPARENT
         };
-        egui::Frame::none()
+        let frame_resp = egui::Frame::none()
             .fill(bg)
             .stroke(egui::Stroke::new(
                 1.0_f32,
@@ -561,7 +767,7 @@ impl GuiApp {
             .inner_margin(egui::Margin::symmetric(12.0, 9.0))
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    draw_art_tile(ui, 46.0, palette_for(track), "♪");
+                    draw_art_tile(ui, 46.0, palette_for(track), &self.note_tex);
                     ui.add_space(6.0);
                     ui.vertical(|ui| {
                         ui.set_min_width(240.0);
@@ -573,7 +779,7 @@ impl GuiApp {
                         } else {
                             RichText::new(track.title.clone()).size(15.0).color(TEXT)
                         };
-                        if ui.add(egui::Label::new(title_style).truncate()).clicked() {
+                        if ui.add(egui::Label::new(title_style).truncate().sense(egui::Sense::click())).clicked() {
                             self.play_at(view, idx);
                         }
                         if ui
@@ -583,7 +789,7 @@ impl GuiApp {
                                         .color(TEXT_DIM)
                                         .size(12.5),
                                 )
-                                .truncate(),
+                                .truncate().sense(egui::Sense::click()),
                             )
                             .clicked()
                         {
@@ -601,15 +807,15 @@ impl GuiApp {
                         draw_eq_bars(ui, !paused);
                     }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        let fav_text = if fav { "♥" } else { "♡" };
-                        let fav_btn =
-                            egui::Button::new(RichText::new(fav_text).size(16.0).color(if fav {
-                                ACCENT_LIGHT
-                            } else {
-                                TEXT_DIM
-                            }))
-                            .fill(PANEL_LIGHT);
-                        if ui.add(fav_btn).clicked() {
+                        if self.icon_button(
+                            ui,
+                            "heart",
+                            SVG_HEART,
+                            if fav { ACCENT_LIGHT } else { TEXT_DIM },
+                            PANEL_LIGHT,
+                            15.0,
+                            9.0,
+                        ) {
                             self.app.library.toggle_favorite(track);
                             if matches!(self.app.view, View::Favorites) {
                                 self.app.clamp_selected();
@@ -632,14 +838,15 @@ impl GuiApp {
                                 self.app.status = format!("Added to queue: {}", track.title);
                             }
                         }
-                        if accent_button(
+                        if self.icon_button(
                             ui,
-                            RichText::new(if current { "❚❚" } else { "▶" })
-                                .size(14.0)
-                                .color(Color32::WHITE),
-                        )
-                        .clicked()
-                        {
+                            if current { "pause" } else { "play" },
+                            if current { SVG_PAUSE } else { SVG_PLAY },
+                            Color32::WHITE,
+                            ACCENT,
+                            15.0,
+                            10.0,
+                        ) {
                             if current && matches!(view, View::Queue) {
                                 self.toggle_pause();
                             } else {
@@ -649,11 +856,50 @@ impl GuiApp {
                     });
                 });
             });
+        let track_menu = track.clone();
+        let fav_label = if fav {
+            "\u{2665}  Remove from favorites"
+        } else {
+            "\u{2665}  Add to favorites"
+        };
+        frame_resp.response.context_menu(|ui| {
+            if ui.button("\u{25B6}  Play").clicked() {
+                self.play_at(view, idx);
+                ui.close_menu();
+            }
+            if ui.button("+  Add to queue").clicked() {
+                if self.app.queue.iter().any(|q| q.same_as(&track_menu)) {
+                    self.app.status = format!("\"{}\" already in queue", track_menu.title);
+                } else {
+                    self.app.queue.push(track_menu.clone());
+                    self.app.status = format!("Added to queue: {}", track_menu.title);
+                }
+                ui.close_menu();
+            }
+            if ui.button(fav_label).clicked() {
+                self.app.library.toggle_favorite(&track_menu);
+                self.app.save_lib();
+                ui.close_menu();
+            }
+            if ui.button("\u{266A}  Add to playlist\u{2026}").clicked() {
+                self.pending_track = Some(track_menu.clone());
+                self.show_add_to_playlist = true;
+                ui.close_menu();
+            }
+            if ui.button("Add to YouTube playlist\u{2026}").clicked() {
+                self.pending_track = Some(track_menu.clone());
+                self.with_rt(|app| app.start_yt_list_chooser());
+                ui.close_menu();
+            }
+            if ui.button("Copy URL").clicked() {
+                ui.ctx().copy_text(track_menu.url.clone());
+                ui.close_menu();
+            }
+        });
         ui.add_space(2.0);
     }
 
     fn draw_hero(&mut self, ui: &mut Ui) {
-        let accent = Color32::from_rgb(88, 36, 52);
         let deep = Color32::from_rgb(34, 22, 38);
         let prev_rect = self.hero_rect;
         let resp = egui::Frame::none()
@@ -662,33 +908,21 @@ impl GuiApp {
             .inner_margin(egui::Margin::same(26.0))
             .show(ui, |ui| {
                 if let Some(rect) = prev_rect {
-                    let painter = ui.painter().clone();
-                    let radius = 20.0;
-                    let steps = 28;
-                    for i in 0..steps {
-                        let t = i as f32 / steps as f32;
-                        let y0 = rect.top() + rect.height() * t;
-                        let y1 = rect.top() + rect.height() * (t + 1.0 / steps as f32) + 1.0;
-                        let ym = (y0 + y1) / 2.0;
-                        let inset = corner_inset(ym, rect.top(), rect.bottom(), radius);
-                        painter.rect_filled(
-                            egui::Rect::from_min_max(
-                                egui::pos2(rect.left() + inset, y0),
-                                egui::pos2(rect.right() - inset, y1),
-                            ),
-                            0.0,
-                            lerp_color(accent, deep, t),
+                    if self.banner_tex.is_none() {
+                        self.banner_tex = Some(ui.ctx().load_texture(
+                            "banner-hero",
+                            rasterize_svg(SVG_HERO, 1200, 420, None),
+                            egui::TextureOptions::LINEAR,
+                        ));
+                    }
+                    if let Some(tex) = &self.banner_tex {
+                        ui.painter().image(
+                            tex.id(),
+                            rect,
+                            egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                            Color32::WHITE,
                         );
                     }
-                    let center = egui::pos2(rect.right() - 84.0, rect.center().y);
-                    painter.circle_filled(center, 80.0, Color32::from_rgba_unmultiplied(255, 77, 79, 36));
-                    painter.text(
-                        center,
-                        egui::Align2::CENTER_CENTER,
-                        "♪",
-                        FontId::proportional(140.0),
-                        Color32::from_rgba_unmultiplied(255, 255, 255, 34),
-                    );
                 }
                 ui.vertical(|ui| {
                     ui.label(RichText::new("Your music, without the browser").size(28.0).strong().color(Color32::WHITE));
@@ -700,7 +934,7 @@ impl GuiApp {
                     );
                     ui.add_space(12.0);
                     ui.horizontal(|ui| {
-                        if accent_button(ui, RichText::new("▶  Liked Videos").strong().color(Color32::WHITE)).clicked() {
+                        if self.icon_text_button(ui, "play", SVG_PLAY, Color32::WHITE, "Liked Videos", ACCENT, Color32::WHITE) {
                             self.app.set_view(View::Search);
                             let h = self.handle.clone();
                             let _g = h.enter();
@@ -742,6 +976,19 @@ impl GuiApp {
                         ui.heading(RichText::new("Playlists").size(30.0).strong().color(TEXT));
                         ui.label(RichText::new("Your local playlists").color(TEXT_DIM).size(13.0));
                         ui.add_space(14.0);
+                        ui.horizontal(|ui| {
+                            if self.icon_text_button(ui, "plus", SVG_PLUS, TEXT, "New YouTube playlist", PANEL_LIGHT, TEXT) {
+                                self.yt_create_text.clear();
+                                self.show_yt_create = true;
+                            }
+                            if self.icon_text_button(ui, "history", SVG_HISTORY, TEXT, "Sync from YouTube", PANEL_LIGHT, TEXT) {
+                                self.with_rt(|app| app.yt_sync_from());
+                            }
+                            if self.icon_text_button(ui, "list", SVG_LIST, TEXT, "List YouTube playlists", PANEL_LIGHT, TEXT) {
+                                self.with_rt(|app| app.yt_list_playlists());
+                            }
+                        });
+                        ui.add_space(10.0);
                     }
                     View::PlaylistTracks => {
                         let name = self
@@ -757,7 +1004,7 @@ impl GuiApp {
                             .map(|p| p.tracks.len())
                             .unwrap_or(0);
                         ui.horizontal(|ui| {
-                            if ghost_button(ui, RichText::new("←  Playlists")).clicked() {
+                            if self.icon_text_button(ui, "chevron-left", SVG_CHEVRON_LEFT, TEXT, "Playlists", PANEL_LIGHT, TEXT) {
                                 self.app.set_view(View::Playlists);
                             }
                             ui.heading(RichText::new(name).size(30.0).strong().color(TEXT));
@@ -809,7 +1056,34 @@ impl GuiApp {
                     }
                 }
 
-                egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+                            if matches!(view, View::Queue) {
+                ui.horizontal(|ui| {
+                    let resp = ui.add(
+                        egui::TextEdit::singleline(&mut self.url_text)
+                            .hint_text("Paste a YouTube song or playlist URL\u{2026}")
+                            .desired_width(460.0),
+                    );
+                    let submit = (resp.lost_focus()
+                        && ctx.input(|i| i.key_pressed(egui::Key::Enter)))
+                        || accent_button(
+                            ui,
+                            RichText::new("Add to queue").strong().color(Color32::WHITE),
+                        )
+                        .clicked();
+                    if submit {
+                        let u = self.url_text.trim().to_string();
+                        if !u.is_empty() {
+                            self.url_text.clear();
+                            let h = self.handle.clone();
+                            let _g = h.enter();
+                            self.app.start_resolve_url(u);
+                        }
+                    }
+                });
+                ui.add_space(12.0);
+            }
+
+            egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
                     match view {
                         View::Playlists => {
                             let pls: Vec<(String, usize)> = self
@@ -829,12 +1103,16 @@ impl GuiApp {
                                     .inner_margin(egui::Margin::symmetric(16.0, 12.0))
                                     .show(ui, |ui| {
                                         ui.horizontal(|ui| {
-                                            auto_tile(ui, name);
+                                            auto_tile(ui, name, &self.note_tex);
                                             ui.add_space(6.0);
                                             ui.vertical(|ui| {
                                                 ui.label(RichText::new(name.clone()).size(16.0).strong().color(TEXT));
                                                 ui.label(RichText::new(format!("{count} tracks")).color(TEXT_DIM).size(12.5));
                                             });
+                                            if ghost_button(ui, RichText::new("Sync to YouTube").size(12.5)).clicked() {
+                                                let pname = name.clone();
+                                                self.with_rt(|app| app.yt_sync_local(pname));
+                                            }
                                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                                 if accent_button(ui, RichText::new("Open").color(Color32::WHITE)).clicked() {
                                                     self.app.selected_playlist = Some(i);
@@ -859,7 +1137,25 @@ impl GuiApp {
                                     _ => "",
                                 };
                                 if !hint.is_empty() {
-                                    ui.label(RichText::new(hint).color(TEXT_DIM));
+                                    ui.add_space(24.0);
+                                    ui.vertical_centered(|ui| {
+                                        if self.empty_tex.is_none() {
+                                            self.empty_tex = Some(ui.ctx().load_texture(
+                                                "banner-empty",
+                                                rasterize_svg(SVG_EMPTY, 480, 320, None),
+                                                egui::TextureOptions::LINEAR,
+                                            ));
+                                        }
+                                        if let Some(tex) = &self.empty_tex {
+                                            ui.add(sized_image_wh(tex, 260.0, 173.0));
+                                        }
+                                        ui.add_space(10.0);
+                                        ui.label(
+                                            RichText::new(hint)
+                                                .color(TEXT_DIM)
+                                                .size(14.0),
+                                        );
+                                    });
                                 }
                             }
                             let mut to_delete: Option<usize> = None;
@@ -936,7 +1232,7 @@ impl GuiApp {
                         ui.set_width(270.0);
                         ui.horizontal(|ui| {
                             if let Some(t) = &current {
-                                draw_art_tile(ui, 52.0, palette_for(t), "♪");
+                                draw_art_tile(ui, 52.0, palette_for(t), &self.note_tex);
                                 ui.add_space(4.0);
                                 ui.vertical(|ui| {
                                     ui.add(
@@ -983,10 +1279,15 @@ impl GuiApp {
                     ui.add_space(spacer);
 
                     let shuffle_on = self.app.config.shuffle;
-                    if ui
-                        .selectable_label(shuffle_on, RichText::new("Shuffle").size(12.5))
-                        .clicked()
-                    {
+                    if self.icon_text_button(
+                        ui,
+                        "shuffle",
+                        SVG_SHUFFLE,
+                        if shuffle_on { GREEN } else { TEXT_DIM },
+                        "Shuffle",
+                        PANEL_LIGHT,
+                        TEXT,
+                    ) {
                         self.app.config.shuffle = !self.app.config.shuffle;
                         let _ = self.app.config.save();
                         if self.app.is_playing {
@@ -1019,37 +1320,44 @@ impl GuiApp {
                             };
                         }
                     }
-                    if ghost_button(ui, RichText::new("⏮").size(15.0)).clicked()
+                    if self.icon_button(ui, "prev", SVG_PREV, TEXT, PANEL_LIGHT, 16.0, 10.0)
                         && self.app.is_playing
                     {
-                        let p = self.app.player.clone();
-                        self.spawn_cmd(async move { p.prev().await });
+                        let h = self.handle.clone();
+                        h.block_on(self.app.prev_track());
                     }
-                    let play_label = if paused || !self.app.is_playing {
-                        "▶"
+                    let (play_key, play_svg) = if paused || !self.app.is_playing {
+                        ("play", SVG_PLAY)
                     } else {
-                        "❚❚"
+                        ("pause", SVG_PAUSE)
                     };
-                    if ui
-                        .add(
-                            egui::Button::new(
-                                RichText::new(play_label).size(20.0).color(Color32::WHITE),
-                            )
-                            .fill(ACCENT)
-                            .min_size(egui::vec2(54.0, 42.0)),
-                        )
-                        .clicked()
-                    {
+                    if self.icon_button(
+                        ui,
+                        play_key,
+                        play_svg,
+                        Color32::WHITE,
+                        ACCENT,
+                        20.0,
+                        17.0,
+                    ) {
                         self.toggle_pause();
                     }
-                    if ghost_button(ui, RichText::new("⏭").size(15.0)).clicked()
+                    if self.icon_button(ui, "next", SVG_NEXT, TEXT, PANEL_LIGHT, 16.0, 10.0)
                         && self.app.is_playing
                     {
-                        let p = self.app.player.clone();
-                        self.spawn_cmd(async move { p.next().await });
+                        let h = self.handle.clone();
+                        h.block_on(self.app.next_track());
                     }
                     let repeat_label = format!("Repeat: {}", self.app.config.repeat);
-                    if ghost_button(ui, RichText::new(repeat_label).size(12.5)).clicked() {
+                    if self.icon_text_button(
+                        ui,
+                        "repeat",
+                        SVG_REPEAT,
+                        TEXT,
+                        &repeat_label,
+                        PANEL_LIGHT,
+                        TEXT,
+                    ) {
                         self.app.config.repeat = match self.app.config.repeat.as_str() {
                             "off" => "all".to_string(),
                             "all" => "one".to_string(),
@@ -1063,13 +1371,16 @@ impl GuiApp {
                     }
 
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if ui
-                            .selectable_label(
-                                self.app.show_lyrics,
-                                RichText::new("Lyrics").size(12.5),
-                            )
-                            .clicked()
-                        {
+                        let lyrics_on = self.app.show_lyrics;
+                        if self.icon_text_button(
+                            ui,
+                            "mic",
+                            SVG_MIC,
+                            if lyrics_on { Color32::WHITE } else { TEXT_DIM },
+                            "Lyrics",
+                            if lyrics_on { ACCENT } else { PANEL_LIGHT },
+                            if lyrics_on { Color32::WHITE } else { TEXT },
+                        ) {
                             self.toggle_lyrics();
                         }
                         ui.add_space(10.0);
@@ -1089,7 +1400,7 @@ impl GuiApp {
                                 self.spawn_cmd(async move { p.set_volume(vol).await });
                             }
                         });
-                        ui.label(RichText::new("Vol").color(TEXT_DIM).size(12.0));
+                        self.icon_image(ui, "volume", SVG_VOLUME, TEXT_DIM, 16.0);
                     });
                 });
 
@@ -1171,7 +1482,7 @@ impl GuiApp {
             .show(ctx, |ui| {
                 if let Some(t) = self.app.current_track() {
                     ui.horizontal(|ui| {
-                        draw_art_tile(ui, 44.0, palette_for(&t), "♪");
+                        draw_art_tile(ui, 44.0, palette_for(&t), &self.note_tex);
                         ui.add_space(4.0);
                         ui.vertical(|ui| {
                             ui.label(RichText::new("Lyrics").size(18.0).strong().color(TEXT));
@@ -1459,10 +1770,89 @@ impl GuiApp {
                 self.show_add_to_playlist = false;
             }
         }
+
+        if self.app.youtube_list_fresh {
+            self.app.youtube_list_fresh = false;
+            self.show_yt_chooser = true;
+        }
+        if self.show_yt_chooser {
+            let mut open = self.show_yt_chooser;
+            let pls = self.app.youtube_playlists.clone();
+            egui::Window::new("Add to YouTube playlist")
+                .open(&mut open)
+                .resizable(false)
+                .show(ctx, |ui| {
+                    if let Some(t) = &self.pending_track {
+                        ui.label(RichText::new(t.title.clone()).strong().color(TEXT));
+                        ui.add_space(6.0);
+                    }
+                    if pls.is_empty() {
+                        ui.label(
+                            RichText::new("No playlists on your YouTube account yet — create one in the Playlists view.")
+                                .color(TEXT_DIM),
+                        );
+                    }
+                    for (id, title) in &pls {
+                        if ui.button(title.clone()).clicked() {
+                            if let Some(t) = self.pending_track.clone() {
+                                if !t.id.is_empty() {
+                                    let pid = id.clone();
+                                    let vid = t.id.clone();
+                                    self.with_rt(|app| app.start_yt_add(pid, vid));
+                                }
+                            }
+                            self.show_yt_chooser = false;
+                        }
+                    }
+                });
+            if !open {
+                self.show_yt_chooser = false;
+            }
+        }
+
+        if self.show_yt_create {
+            let mut open = self.show_yt_create;
+            egui::Window::new("New YouTube playlist")
+                .open(&mut open)
+                .resizable(false)
+                .show(ctx, |ui| {
+                    let resp = ui.add(
+                        egui::TextEdit::singleline(&mut self.yt_create_text)
+                            .hint_text("Playlist name"),
+                    );
+                    let enter = resp.lost_focus()
+                        && ui.ctx().input(|i| i.key_pressed(egui::Key::Enter));
+                    if enter
+                        || accent_button(
+                            ui,
+                            RichText::new("Create").strong().color(Color32::WHITE),
+                        )
+                        .clicked()
+                    {
+                        let name = self.yt_create_text.trim().to_string();
+                        if !name.is_empty() {
+                            self.yt_create_text.clear();
+                            self.show_yt_create = false;
+                            self.with_rt(|app| app.yt_create_playlist(name));
+                        }
+                    }
+                    ui.add_space(4.0);
+                    ui.label(
+                        RichText::new(
+                            "Creates a private playlist on your YouTube account. Requires browser cookies (sidebar \u{2192} Settings).",
+                        )
+                        .color(TEXT_DIM)
+                        .size(12.0),
+                    );
+                });
+            if !open {
+                self.show_yt_create = false;
+            }
+        }
     }
 }
 
-fn auto_tile(ui: &mut Ui, name: &str) {
+fn auto_tile(ui: &mut Ui, name: &str, tex: &egui::TextureHandle) {
     let sum: usize = name.bytes().map(|b| b as usize).sum();
     const PALETTE: [(u8, u8, u8); 5] = [
         (255, 77, 79),
@@ -1472,12 +1862,12 @@ fn auto_tile(ui: &mut Ui, name: &str) {
         (245, 158, 11),
     ];
     let (r, g, b) = PALETTE[sum % PALETTE.len()];
-    draw_art_tile(ui, 46.0, Color32::from_rgb(r, g, b), "♪");
+    draw_art_tile(ui, 46.0, Color32::from_rgb(r, g, b), tex);
 }
 
 impl eframe::App for GuiApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        ctx.request_repaint_after(Duration::from_millis(250));
+        ctx.request_repaint_after(Duration::from_millis(500));
         self.poll();
         self.handle_shortcuts(ctx);
 
@@ -1489,7 +1879,7 @@ impl eframe::App for GuiApp {
             )
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
-                    draw_art_tile(ui, 34.0, ACCENT, "♪");
+                    ui.add(sized_image(&self.logo_tex, 34.0));
                     ui.add_space(4.0);
                     ui.label(RichText::new("yt-music").size(19.0).strong().color(TEXT));
                     ui.add_space(12.0);
@@ -1500,7 +1890,7 @@ impl eframe::App for GuiApp {
                         .inner_margin(egui::Margin::symmetric(14.0, 5.0))
                         .show(ui, |ui| {
                             ui.horizontal(|ui| {
-                                ui.label(RichText::new("🔍").color(TEXT_DIM));
+                                self.icon_image(ui, "search", SVG_SEARCH, TEXT_DIM, 15.0);
                                 let resp = ui.add(
                                     egui::TextEdit::singleline(&mut self.search_text)
                                         .frame(false)
@@ -1520,7 +1910,7 @@ impl eframe::App for GuiApp {
                     if submit {
                         self.submit_search();
                     }
-                    if ghost_button(ui, RichText::new("♥  Liked").color(TEXT)).clicked() {
+                    if self.icon_text_button(ui, "heart", SVG_HEART, ACCENT_LIGHT, "Liked", PANEL_LIGHT, TEXT) {
                         self.app.set_view(View::Search);
                         let h = self.handle.clone();
                         let _g = h.enter();
@@ -1536,7 +1926,7 @@ impl eframe::App for GuiApp {
                         if ghost_button(ui, RichText::new("Help").color(TEXT)).clicked() {
                             self.show_help = true;
                         }
-                        if ghost_button(ui, RichText::new("⚙  Settings").color(TEXT)).clicked() {
+                        if self.icon_text_button(ui, "settings", SVG_SETTINGS, TEXT, "Settings", PANEL_LIGHT, TEXT) {
                             self.show_settings = true;
                         }
                     });

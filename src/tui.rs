@@ -375,6 +375,7 @@ fn draw_footer(f: &mut Frame, app: &App, area: Rect) {
             PromptKind::Search => "Search: ",
             PromptKind::NewPlaylist => "New playlist name: ",
             PromptKind::AddToPlaylist(_) => "Playlist name (Enter adds): ",
+            PromptKind::AddUrl => "Paste YouTube song/playlist URL: ",
         };
         let mut shown = String::new();
         for (i, ch) in app.prompt_text.chars().enumerate() {

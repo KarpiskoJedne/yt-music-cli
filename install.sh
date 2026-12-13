@@ -87,6 +87,16 @@ echo "==> Building (release)..."
 mkdir -p "$INSTALL_DIR"
 install -Dm755 "$src_dir/target/release/yt-music" "$INSTALL_DIR/yt-music"
 
+# --- optional Python venv with ytmusicapi (YouTube playlists/sync) -------
+if command -v python3 >/dev/null 2>&1; then
+  echo "==> Setting up optional YouTube sync (ytmusicapi in ~/.config/yt-music/venv)..."
+  if python3 -m venv "$HOME/.config/yt-music/venv" && "$HOME/.config/yt-music/venv/bin/pip" install -q ytmusicapi; then
+    echo "    YouTube playlist creation/sync enabled."
+  else
+    echo "    Warning: could not set up ytmusicapi venv; YouTube sync will be unavailable (feature is optional)." >&2
+  fi
+fi
+
 # --- mpv config (only if missing — never clobber user settings) -----------
 mkdir -p "$HOME/.config/mpv" "$HOME/.config/yt-music"
 if [ ! -f "$HOME/.config/mpv/mpv.conf" ]; then

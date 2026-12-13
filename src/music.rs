@@ -134,7 +134,7 @@ pub fn url_encode(s: &str) -> String {
     out
 }
 
-fn sanitize_id(id: &str) -> String {
+pub fn sanitize_id(id: &str) -> String {
     let s: String = id
         .chars()
         .map(|c| {
@@ -283,6 +283,165 @@ pub fn current_lrc_line(lines: &[(f64, String)], pos_secs: f64) -> Option<usize>
         }
     }
     cur
+}
+
+
+#[derive(Debug, Clone)]
+pub enum DownloadEvent {
+    Progress(u8),
+    Done(std::result::Result<std::path::PathBuf, String>),
+}
+
+fn cache_stem(track: &Track) -> String {
+    if !track.id.is_empty() {
+        return sanitize_id(&track.id);
+    }
+    let mut h: u64 = 0xcbf29ce484222325;
+    for b in track.url.bytes() {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    format!("u{h:016x}")
+}
+
+pub fn cached_file(cache_dir: &Path, track: &Track) -> Option<std::path::PathBuf> {
+    let stem = format!("{}.", cache_stem(track));
+    let mut found: Vec<std::path::PathBuf> = std::fs::read_dir(cache_dir)
+        .ok()?
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| {
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .map(|n| n.starts_with(&stem) && !n.ends_with(".part"))
+                .unwrap_or(false)
+        })
+        .collect();
+    found.sort();
+    found.into_iter().next()
+}
+
+fn evict_cache(cache_dir: &Path, cap_bytes: u64) {
+    let mut files: Vec<(std::time::SystemTime, u64, std::path::PathBuf)> = Vec::new();
+    let mut total: u64 = 0;
+    if let Ok(rd) = std::fs::read_dir(cache_dir) {
+        for e in rd.flatten() {
+            if let Ok(m) = e.metadata() {
+                if m.is_file() {
+                    total += m.len();
+                    files.push((
+                        m.modified().unwrap_or(std::time::SystemTime::UNIX_EPOCH),
+                        m.len(),
+                        e.path(),
+                    ));
+                }
+            }
+        }
+    }
+    files.sort();
+    for (_, size, path) in files {
+        if total <= cap_bytes {
+            break;
+        }
+        if std::fs::remove_file(&path).is_ok() {
+            total = total.saturating_sub(size);
+        }
+    }
+}
+
+pub async fn download_track(
+    track: &Track,
+    cache_dir: &Path,
+    browser: Option<&str>,
+    tx: tokio::sync::mpsc::Sender<DownloadEvent>,
+) {
+    use tokio::io::{AsyncBufReadExt, BufReader};
+    if let Some(f) = cached_file(cache_dir, track) {
+        let _ = tx.send(DownloadEvent::Done(Ok(f))).await;
+        return;
+    }
+    let _ = tokio::fs::create_dir_all(cache_dir).await;
+    evict_cache(cache_dir, 800 * 1024 * 1024);
+
+    let out_tmpl = cache_dir
+        .join(format!("{}.%(ext)s", cache_stem(track)))
+        .to_string_lossy()
+        .to_string();
+    let mut cmd = tokio::process::Command::new("yt-dlp");
+    cmd.arg("--no-warnings")
+        .arg("--no-playlist")
+        .arg("-f")
+        .arg("bestaudio/best")
+        .arg("-o")
+        .arg(&out_tmpl);
+    if let Some(spec) = browser {
+        if !spec.is_empty() {
+            cmd.arg("--cookies-from-browser").arg(spec);
+        }
+    }
+    cmd.arg(&track.url)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped());
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(e) => {
+            let _ = tx
+                .send(DownloadEvent::Done(Err(format!(
+                    "Failed to run yt-dlp: {e}"
+                ))))
+                .await;
+            return;
+        }
+    };
+    let stderr = child.stderr.take();
+    let mut last_pct: i16 = -1;
+    let mut tail: Vec<String> = Vec::new();
+    if let Some(stderr) = stderr {
+        let mut lines = BufReader::new(stderr).lines();
+        while let Ok(Some(line)) = lines.next_line().await {
+            if let Some(pct) = line.split('%').next().and_then(|pre| {
+                pre.split_whitespace()
+                    .last()
+                    .and_then(|t| t.parse::<f32>().ok())
+            }) {
+                let p = pct.clamp(0.0, 100.0) as u8;
+                if p as i16 != last_pct {
+                    last_pct = p as i16;
+                    if tx.send(DownloadEvent::Progress(p)).await.is_err() {
+                        break;
+                    }
+                }
+            }
+            tail.push(line.trim().to_string());
+            if tail.len() > 3 {
+                tail.remove(0);
+            }
+        }
+    }
+    match child.wait().await {
+        Ok(status) if status.success() => {
+            if let Some(f) = cached_file(cache_dir, track) {
+                let _ = tx.send(DownloadEvent::Done(Ok(f))).await;
+            } else {
+                let _ = tx
+                    .send(DownloadEvent::Done(Err(
+                        "yt-dlp finished but audio file not found".to_string(),
+                    )))
+                    .await;
+            }
+        }
+        _ => {
+            let msg = tail.join(" ");
+            let _ = tx
+                .send(DownloadEvent::Done(Err(if msg.is_empty() {
+                    "Download failed".to_string()
+                } else {
+                    format!("Download failed: {msg}")
+                })))
+                .await;
+        }
+    }
 }
 
 #[cfg(test)]

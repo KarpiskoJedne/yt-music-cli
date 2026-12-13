@@ -1,7 +1,7 @@
 # yt-music
 
 Lekki odtwarzacz YouTube Music — nowoczesne **GUI w Rust** (egui/eframe) jako interfejs domyślny, plus pełny interfejs terminalowy (TUI, Ratatui).
-Audio odtwarza `mpv` (bez wideo, zero GPU na wideo), streamy rozwiązuje `yt-dlp`, sterowanie idzie przez natywne mpv IPC (Unix socket, bez `socat`).
+Utwory są pobierane przez `yt-dlp` do lokalnego cache (~/.config/yt-music/cache) i odtwarzane z pliku przez `mpv` (bez wideo) — niezawodnie, z seekowaniem i bez urywania strumienia. Sterowanie idzie przez natywne mpv IPC (Unix socket, bez `socat`).
 
 ## Instalacja (jedno polecenie)
 
@@ -40,7 +40,11 @@ yt-music                  # GUI (bez wyświetlacza automatycznie spada do TUI)
 yt-music gui              # GUI
 yt-music tui              # interfejs terminalowy (TUI)
 yt-music search daft punk # wyszukaj i wypisz wyniki (bez GUI/TUI)
-yt-music play daft punk   # odtwórz pierwszy wynik przez mpv
+yt-music play daft punk   # pobierz i odtwórz pierwszy wynik
+yt-music yt-create Moja playlista   # utwórz prywatną playlistę na YouTube
+yt-music yt-list          # wypisz swoje playlisty z YouTube
+yt-music yt-sync Moja playlista     # zsynchronizuj lokalną playlistę z YouTube
+yt-music yt-signin        # zaloguj się do YouTube (OAuth, potrzebne do zapisu)
 yt-music --help
 ```
 
@@ -67,6 +71,7 @@ YT_MUSIC_BROWSER=chrome yt-music
 - Dolny pasek odtwarzacza: tytuł, play/pause, next/prev, shuffle, repeat (off/all/one), suwak pozycji (seek), głośność, przełącznik tekstów
 - Panel **tekstów piosenek** (`Lyrics`) — synchroniczne LRC z LRCLIB, podświetlenie bieżącej linii, autoscroll, cache na dysku
 - Okna: **Settings** (cookies przeglądarki, shuffle, repeat), **Help**, tworzenie playlisty, dodawanie utworu do playlisty
+- **Ikony SVG** (logo, nawigacja, transport, wolumen) i banery rastrowe z plików SVG w `assets/`
 - Skróty: `Space` pauza, `N`/`P` następny/poprzedni, `L` teksty, `F` ulubione
 
 ### Wspólne (GUI + TUI)
@@ -76,6 +81,10 @@ YT_MUSIC_BROWSER=chrome yt-music
 - **Liked Videos** i **Twoje playlisty z YouTube** (wymagają cookies przeglądarki)
 - **Sterowanie mpv**: pauza, next/prev, volume, mute, seek ±10 s, shuffle, repeat
 - **Wybór przeglądarki do cookies** z auto-wykrywaniem profili
+- **Menu kontekstowe** utworu (prawy przycisk): graj, kolejka, ulubione, playlisty, YouTube, kopiuj URL
+- **Dodawanie z URL**: wklej link do utworu/playlisty YouTube w widoku Queue
+- **Playlisty na YouTube**: tworzenie, listowanie i dodawanie utworów (cookies przeglądarki); **synchronizacja** w obie strony — z YouTube (Liked + playlisty → biblioteka lokalna) i na YouTube (lokalna playlista → YouTube, brakujące utwory dopisywane)
+- **Logowanie OAuth** do YouTube (przycisk w sidebarze) — potrzebne, gdy zapis przez cookies jest odrzucany
 
 ### Skróty TUI
 
@@ -110,6 +119,9 @@ YT_MUSIC_BROWSER=chrome yt-music
 - `~/.config/yt-music/config.yaml` — przeglądarka, `cookies_decided` (zgoda), głośność, shuffle, repeat
 - `~/.config/yt-music/library.json` — historia, ulubione, playlisty lokalne
 - `~/.config/yt-music/lyrics/` — cache tekstów z LRCLIB
+- `~/.config/yt-music/cache/` — pobrane pliki audio (cache odtwarzania, limit 800 MB)
+- `~/.config/yt-music/yt-auth/` — cookies/auth do YouTube (w tym `oauth.json` po zalogowaniu)
+- `~/.config/yt-music/venv/` — opcjonalny venv z `ytmusicapi` (zakładany przez instalator)
 - `~/.config/mpv/mpv.conf` — instalator tworzy domyślny tylko, jeśli plik nie istnieje
 
 ## Licencja

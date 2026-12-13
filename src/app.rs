@@ -1,11 +1,12 @@
 use crate::config::{detect_browsers, save_library, BrowserOption, Config};
-use crate::music;
+use crate::music::{self, DownloadEvent};
 use crate::player::{PlaybackStatus, Player};
 use crate::types::{Library, Lyrics, Track};
 use anyhow::Result;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use std::path::PathBuf;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-use tokio::sync::oneshot;
+use tokio::sync::{mpsc, oneshot};
 
 pub enum Action {
     Quit,
@@ -63,6 +64,7 @@ pub enum PromptKind {
     Search,
     NewPlaylist,
     AddToPlaylist(Track),
+    AddUrl,
 }
 
 #[derive(Clone)]
@@ -98,6 +100,18 @@ pub struct App {
     load_rx: Option<oneshot::Receiver<Result<Vec<Track>, String>>>,
     lyrics_rx: Option<oneshot::Receiver<Result<Lyrics, String>>>,
     last_poll: Instant,
+    cache_dir: PathBuf,
+    download_rx: Option<mpsc::Receiver<DownloadEvent>>,
+    downloading: bool,
+    last_pct: i16,
+    resolve_rx: Option<oneshot::Receiver<Result<Vec<Track>, String>>>,
+    yt_rx: Option<oneshot::Receiver<Result<String, String>>>,
+    yt_busy: bool,
+    yt_list_rx: Option<oneshot::Receiver<Result<Vec<(String, String)>, String>>>,
+    yt_log_rx: Option<mpsc::Receiver<String>>,
+    yt_list_busy: bool,
+    pub youtube_playlists: Vec<(String, String)>,
+    pub youtube_list_fresh: bool,
 }
 
 fn shuffle_vec<T>(v: &mut Vec<T>) {
@@ -150,6 +164,18 @@ impl App {
             load_rx: None,
             lyrics_rx: None,
             last_poll: Instant::now(),
+            cache_dir: crate::config::cache_dir(),
+            download_rx: None,
+            downloading: false,
+            last_pct: -1,
+            resolve_rx: None,
+            yt_rx: None,
+            yt_busy: false,
+            yt_list_rx: None,
+            yt_log_rx: None,
+            yt_list_busy: false,
+            youtube_playlists: Vec::new(),
+            youtube_list_fresh: false,
         }
     }
 
@@ -380,40 +406,503 @@ impl App {
         self.load_rx.is_some()
     }
 
-    pub fn poll_channels(&mut self) {
+    pub async fn poll_channels(&mut self) {
         self.poll_load();
         self.poll_lyrics();
+        self.poll_resolve();
+        self.poll_yt();
+        self.poll_yt_list();
+        self.poll_yt_log();
+        self.poll_downloads().await;
     }
 
-    pub async fn refresh_playback(&mut self) {
-        if !self.player.is_running().await {
-            if self.is_playing {
-                self.is_playing = false;
-                self.playback = None;
-                self.status = "Playback finished.".to_string();
-            }
-            return;
-        }
-        if let Some(st) = self.player.status().await {
-            let new_idx = st.playlist_pos.filter(|p| *p >= 0).map(|p| p as usize);
-            self.playback = Some(st);
-            if let Some(i) = new_idx {
-                if i < self.queue.len() && self.current_index != Some(i) {
-                    self.current_index = Some(i);
-                    let t = self.queue[i].clone();
-                    self.library.push_history(&t);
-                    self.save_lib();
-                    if self.show_lyrics {
-                        self.ensure_lyrics(&t);
+    async fn poll_downloads(&mut self) {
+        let mut events: Vec<DownloadEvent> = Vec::new();
+        let mut closed = false;
+        {
+            if let Some(rx) = &mut self.download_rx {
+                loop {
+                    match rx.try_recv() {
+                        Ok(ev) => events.push(ev),
+                        Err(mpsc::error::TryRecvError::Empty) => break,
+                        Err(mpsc::error::TryRecvError::Disconnected) => {
+                            closed = true;
+                            break;
+                        }
                     }
+                }
+            }
+        }
+        let mut done: Option<Result<PathBuf, String>> = None;
+        for ev in events {
+            match ev {
+                DownloadEvent::Progress(p) => {
+                    if p as i16 != self.last_pct {
+                        self.last_pct = p as i16;
+                        if let Some(t) = self.current_track() {
+                            self.status =
+                                format!("Downloading {} ({}%) — {}", t.title, p, t.uploader);
+                        }
+                    }
+                }
+                DownloadEvent::Done(r) => done = Some(r),
+            }
+        }
+        if done.is_some() || closed {
+            self.download_rx = None;
+        }
+        if let Some(res) = done {
+            self.downloading = false;
+            self.last_pct = -1;
+            match res {
+                Ok(path) => {
+                    if let Some(t) = self.current_track() {
+                        self.play_file_now(&t, &path).await;
+                    }
+                }
+                Err(e) => {
+                    self.is_playing = false;
+                    self.status = format!("{e} — check connection / browser cookies in Settings");
+                }
+            }
+        } else if closed && self.downloading {
+            self.downloading = false;
+            self.last_pct = -1;
+        }
+    }
+
+    fn poll_resolve(&mut self) {
+        let mut finished: Option<Result<Vec<Track>, String>> = None;
+        let mut closed = false;
+        if let Some(rx) = &mut self.resolve_rx {
+            match rx.try_recv() {
+                Ok(res) => finished = Some(res),
+                Err(oneshot::error::TryRecvError::Closed) => closed = true,
+                Err(oneshot::error::TryRecvError::Empty) => {}
+            }
+        }
+        if finished.is_some() || closed {
+            self.resolve_rx = None;
+        }
+        if let Some(res) = finished {
+            match res {
+                Ok(tracks) => {
+                    let mut added = 0usize;
+                    for t in tracks {
+                        if !self.queue.iter().any(|q| q.same_as(&t)) {
+                            self.queue.push(t);
+                            added += 1;
+                        }
+                    }
+                    self.status = format!(
+                        "Added {added} track(s) to queue — open Queue and press Enter"
+                    );
+                }
+                Err(e) => {
+                    self.status = format!("Could not resolve URL: {e}");
                 }
             }
         }
     }
 
+    pub fn poll_yt(&mut self) {
+        let mut finished: Option<Result<String, String>> = None;
+        let mut closed = false;
+        if let Some(rx) = &mut self.yt_rx {
+            match rx.try_recv() {
+                Ok(res) => finished = Some(res),
+                Err(oneshot::error::TryRecvError::Closed) => closed = true,
+                Err(oneshot::error::TryRecvError::Empty) => {}
+            }
+        }
+        if finished.is_some() || closed {
+            self.yt_rx = None;
+            self.yt_busy = false;
+        }
+        if let Some(res) = finished {
+            self.status = match res {
+                Ok(m) => m,
+                Err(e) => format!("YouTube error: {e}"),
+            };
+        }
+    }
+
+    fn poll_yt_list(&mut self) {
+        let mut finished: Option<Result<Vec<(String, String)>, String>> = None;
+        let mut closed = false;
+        if let Some(rx) = &mut self.yt_list_rx {
+            match rx.try_recv() {
+                Ok(res) => finished = Some(res),
+                Err(oneshot::error::TryRecvError::Closed) => closed = true,
+                Err(oneshot::error::TryRecvError::Empty) => {}
+            }
+        }
+        if finished.is_some() || closed {
+            self.yt_list_rx = None;
+            self.yt_list_busy = false;
+        }
+        if let Some(res) = finished {
+            match res {
+                Ok(list) => {
+                    self.youtube_playlists = list;
+                    self.youtube_list_fresh = true;
+                    self.status = "Choose a YouTube playlist".to_string();
+                }
+                Err(e) => {
+                    self.status = format!("YouTube error: {e}");
+                }
+            }
+        }
+    }
+
+    pub fn start_yt_list_chooser(&mut self) {
+        let Some(spec) = self.yt_spec() else {
+            self.status =
+                "Pick a browser for cookies first (sidebar \u{2192} Settings)".to_string();
+            return;
+        };
+        if self.yt_list_busy {
+            return;
+        }
+        let (tx, rx) = oneshot::channel();
+        tokio::spawn(async move {
+            let _ = tx.send(
+                crate::youtube::list_playlists(&spec)
+                    .await
+                    .map_err(|e| format!("{e:#}")),
+            );
+        });
+        self.yt_list_rx = Some(rx);
+        self.yt_list_busy = true;
+        self.status = "Loading your YouTube playlists\u{2026}".to_string();
+    }
+
+    pub fn start_yt_add(&mut self, playlist_id: String, video_id: String) {
+        let Some(spec) = self.yt_spec() else {
+            self.status =
+                "Pick a browser for cookies first (sidebar \u{2192} Settings)".to_string();
+            return;
+        };
+        self.start_yt_task(
+            async move {
+                crate::youtube::add_items(&spec, &playlist_id, &[video_id]).await?;
+                Ok("Added to YouTube playlist".to_string())
+            },
+            "Adding to YouTube playlist\u{2026}",
+        );
+    }
+
+    fn start_yt_task<F>(&mut self, fut: F, label: &str)
+    where
+        F: std::future::Future<Output = Result<String>> + Send + 'static,
+    {
+        if self.yt_busy {
+            self.status = "YouTube task already running\u{2026}".to_string();
+            return;
+        }
+        let (tx, rx) = oneshot::channel();
+        tokio::spawn(async move {
+            let _ = tx.send(fut.await.map_err(|e| format!("{e:#}")));
+        });
+        self.yt_rx = Some(rx);
+        self.yt_busy = true;
+        self.status = label.to_string();
+    }
+
+    fn yt_spec(&self) -> Option<String> {
+        self.config.browser.clone()
+    }
+
+    pub fn yt_create_playlist(&mut self, title: String) {
+        let Some(spec) = self.yt_spec() else {
+            self.status =
+                "Pick a browser for cookies first (sidebar → Settings)".to_string();
+            return;
+        };
+        let t = title.clone();
+        self.start_yt_task(
+            async move {
+                let id = crate::youtube::create_playlist(&spec, &t).await?;
+                Ok(format!("YouTube: created private playlist '{t}' ({id})"))
+            },
+            "Creating YouTube playlist\u{2026}",
+        );
+    }
+
+    pub fn yt_list_playlists(&mut self) {
+        let Some(spec) = self.yt_spec() else {
+            self.status =
+                "Pick a browser for cookies first (sidebar → Settings)".to_string();
+            return;
+        };
+        self.start_yt_task(
+            async move {
+                let pls = crate::youtube::list_playlists(&spec).await?;
+                if pls.is_empty() {
+                    Ok("YouTube: no playlists found on this account".to_string())
+                } else {
+                    let mut msg = format!("YouTube playlists ({}): ", pls.len());
+                    msg.push_str(
+                        &pls.iter()
+                            .map(|(_, t)| t.as_str())
+                            .collect::<Vec<_>>()
+                            .join(", "),
+                    );
+                    msg.truncate(300);
+                    Ok(msg)
+                }
+            },
+            "Loading your YouTube playlists\u{2026}",
+        );
+    }
+
+    pub fn yt_sync_local(&mut self, name: String) {
+        let Some(spec) = self.yt_spec() else {
+            self.status =
+                "Pick a browser for cookies first (sidebar → Settings)".to_string();
+            return;
+        };
+        let Some(pl) = self
+            .library
+            .playlists
+            .iter()
+            .find(|p| p.name.eq_ignore_ascii_case(&name))
+            .cloned()
+        else {
+            self.status = format!("Local playlist '{name}' not found");
+            return;
+        };
+        let pname = pl.name.clone();
+        self.start_yt_task(
+            async move {
+                crate::youtube::sync_local_to_youtube(&spec, &pname, &pl.tracks).await
+            },
+            "Syncing playlist to YouTube\u{2026}",
+        );
+    }
+
+    pub fn yt_sync_from(&mut self) {
+        let Some(spec) = self.yt_spec() else {
+            self.status =
+                "Pick a browser for cookies first (sidebar → Settings)".to_string();
+            return;
+        };
+        let mut lib = self.library.clone();
+        self.start_yt_task(
+            async move {
+                let liked = crate::music::load_liked(Some(spec.as_str()))
+                    .await?;
+                let mut added_favs = 0usize;
+                for t in &liked {
+                    if !lib.is_favorite(t) {
+                        lib.favorites.push(t.clone());
+                        added_favs += 1;
+                    }
+                }
+                let index = crate::music::load_playlist(
+                    crate::music::PLAYLISTS_URL,
+                    Some(spec.as_str()),
+                )
+                .await?;
+                let mut pl_count = 0usize;
+                for entry in index.iter().take(15) {
+                    if !crate::music::is_playlist_url(&entry.url) {
+                        continue;
+                    }
+                    if let Ok(tracks) =
+                        crate::music::load_playlist(&entry.url, Some(spec.as_str())).await
+                    {
+                        pl_count += 1;
+                        if let Some(pl) = lib
+                            .playlists
+                            .iter_mut()
+                            .find(|p| p.name.eq_ignore_ascii_case(&entry.title))
+                        {
+                            for t in tracks {
+                                if !pl.tracks.iter().any(|x| x.same_as(&t)) {
+                                    pl.tracks.push(t);
+                                }
+                            }
+                        } else {
+                            lib.playlists.push(crate::types::LocalPlaylist {
+                                name: entry.title.clone(),
+                                tracks,
+                            });
+                        }
+                    }
+                }
+                crate::config::save_library(&lib)?;
+                Ok(format!(
+                    "Synced from YouTube: {} liked videos ({} new favorites), {} playlists imported",
+                    liked.len(),
+                    added_favs,
+                    pl_count
+                ))
+            },
+            "Syncing from YouTube\u{2026}",
+        );
+    }
+
+    pub fn yt_sign_in(&mut self) {
+        if self.yt_busy || self.yt_list_busy {
+            self.status = "YouTube task already running\u{2026}".to_string();
+            return;
+        }
+        let (tx, rx) = mpsc::channel(32);
+        self.yt_log_rx = Some(rx);
+        self.yt_busy = true;
+        tokio::spawn(async move {
+            match crate::youtube::sign_in_oauth_stream(tx.clone()).await {
+                Ok(()) => {
+                    let _ = tx.send("OAUTH_DONE".to_string()).await;
+                }
+                Err(e) => {
+                    let _ = tx.send(format!("OAUTH_ERR {e:#}")).await;
+                }
+            }
+        });
+        self.status =
+            "Opening your browser for YouTube sign-in \u{2014} enter the code shown there\u{2026}"
+                .to_string();
+    }
+
+    fn poll_yt_log(&mut self) {
+        let mut lines: Vec<String> = Vec::new();
+        let mut closed = false;
+        {
+            if let Some(rx) = &mut self.yt_log_rx {
+                loop {
+                    match rx.try_recv() {
+                        Ok(line) => lines.push(line),
+                        Err(mpsc::error::TryRecvError::Empty) => break,
+                        Err(mpsc::error::TryRecvError::Disconnected) => {
+                            closed = true;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        let mut finished: Option<String> = None;
+        for line in &lines {
+            if line == "OAUTH_DONE" {
+                finished = Some("Signed in to YouTube \u{2014} playlist creation/sync enabled.".to_string());
+            } else if let Some(rest) = line.strip_prefix("OAUTH_ERR") {
+                finished = Some(format!("Sign-in failed: {}", rest.trim()));
+            } else {
+                self.status = line.chars().take(240).collect();
+            }
+        }
+        if finished.is_some() || closed {
+            self.yt_log_rx = None;
+            if self.yt_busy && finished.is_none() {
+                self.yt_busy = false;
+            }
+        }
+        if let Some(msg) = finished {
+            self.yt_busy = false;
+            self.status = msg;
+        }
+    }
+
+    pub fn start_resolve_url(&mut self, url: String) {
+        let browser = self.config.browser.clone();
+        let (tx, rx) = oneshot::channel();
+        tokio::spawn(async move {
+            let _ = tx.send(
+                music::load_playlist(&url, browser.as_deref())
+                    .await
+                    .map_err(|e| format!("{e:#}")),
+            );
+        });
+        self.resolve_rx = Some(rx);
+        self.status = "Resolving URL…".to_string();
+    }
+
+    pub async fn next_track(&mut self) {
+        if self.queue.is_empty() {
+            return;
+        }
+        let target = match self.current_index {
+            Some(i) if i + 1 < self.queue.len() => i + 1,
+            Some(_) => {
+                if self.config.repeat == "all" {
+                    0
+                } else {
+                    self.status = "End of queue".to_string();
+                    return;
+                }
+            }
+            None => 0,
+        };
+        self.play_tracks_now(target).await;
+    }
+
+    pub async fn prev_track(&mut self) {
+        if self.queue.is_empty() {
+            return;
+        }
+        let target = match self.current_index {
+            Some(i) if i > 0 => i - 1,
+            Some(_) => {
+                if self.config.repeat == "all" {
+                    self.queue.len() - 1
+                } else {
+                    0
+                }
+            }
+            None => 0,
+        };
+        self.play_tracks_now(target).await;
+    }
+
+    pub async fn refresh_playback(&mut self) {
+        if !self.player.is_running().await {
+            if self.is_playing && !self.downloading {
+                self.is_playing = false;
+                let early = matches!(&self.playback, Some(pb) if pb.duration_secs > 0.0 && pb.pos_secs < pb.duration_secs * 0.9);
+                self.playback = None;
+                let idx = self.current_index;
+                match self.config.repeat.as_str() {
+                    "one" => {
+                        if let Some(i) = idx {
+                            self.play_tracks_now(i).await;
+                            return;
+                        }
+                    }
+                    "all" => {
+                        if !self.queue.is_empty() {
+                            self.play_tracks_now(0).await;
+                            return;
+                        }
+                    }
+                    _ => {
+                        if let Some(i) = idx.filter(|i| *i + 1 < self.queue.len()) {
+                            self.play_tracks_now(i + 1).await;
+                            return;
+                        }
+                    }
+                }
+                self.status = if early {
+                    let tail = self.player.last_log_line();
+                    if tail.is_empty() {
+                        "Playback stopped unexpectedly.".into()
+                    } else {
+                        format!("Playback stopped: {tail}")
+                    }
+                } else {
+                    "Finished.".into()
+                };
+            }
+            return;
+        }
+        if let Some(st) = self.player.status().await {
+            self.playback = Some(st);
+        }
+    }
+
     pub async fn on_tick(&mut self) -> Result<()> {
-        self.poll_load();
-        self.poll_lyrics();
+        self.poll_channels().await;
         if self.last_poll.elapsed() >= Duration::from_millis(500) {
             self.last_poll = Instant::now();
             self.refresh_playback().await;
@@ -441,34 +930,53 @@ impl App {
         }
     }
 
-    pub async fn play_tracks_now(&mut self, start: usize) {
-        let tracks = self.queue.clone();
-        let browser = self.config.browser.clone();
-        let volume = self.config.volume;
-        let repeat = self.config.repeat.clone();
+    async fn play_file_now(&mut self, track: &Track, path: &std::path::Path) {
         match self
             .player
-            .play_tracks(&tracks, start, browser.as_deref(), volume, &repeat)
+            .play_file(path, self.config.volume, &self.config.repeat)
             .await
         {
             Ok(()) => {
                 self.is_playing = true;
+                self.downloading = false;
                 self.playback = None;
                 self.last_poll = Instant::now();
-                if let Some(t) = tracks.get(start) {
-                    self.status = format!("Playing: {} — {}", t.title, t.uploader);
-                    self.library.push_history(t);
-                    self.save_lib();
-                    if self.show_lyrics {
-                        self.ensure_lyrics(t);
-                    }
+                self.status = format!("Playing: {} — {}", track.title, track.uploader);
+                self.library.push_history(track);
+                self.save_lib();
+                if self.show_lyrics {
+                    self.ensure_lyrics(track);
                 }
             }
             Err(e) => {
                 self.is_playing = false;
-                self.status = format!("Error: {e:#}");
+                self.status = format!("Playback error: {e:#}");
             }
         }
+    }
+
+    pub async fn play_tracks_now(&mut self, start: usize) {
+        let Some(track) = self.queue.get(start).cloned() else {
+            return;
+        };
+        self.current_index = Some(start);
+        self.last_pct = -1;
+        if let Some(path) = music::cached_file(&self.cache_dir, &track) {
+            self.play_file_now(&track, &path).await;
+            return;
+        }
+        let (tx, rx) = mpsc::channel(32);
+        let cache = self.cache_dir.clone();
+        let browser = self.config.browser.clone();
+        let track2 = track.clone();
+        tokio::spawn(async move {
+            music::download_track(&track2, &cache, browser.as_deref(), tx).await;
+        });
+        self.download_rx = Some(rx);
+        self.downloading = true;
+        self.is_playing = false;
+        self.playback = None;
+        self.status = format!("Downloading: {} — {}", track.title, track.uploader);
     }
 
     pub async fn play_selected(&mut self) {
@@ -493,15 +1001,7 @@ impl App {
             View::Queue => {
                 let idx = self.selected;
                 if idx < self.queue.len() {
-                    if self.is_playing {
-                        let _ = self.player.jump(idx).await;
-                        self.current_index = Some(idx);
-                        self.status = format!("Queue position {}", idx + 1);
-                        self.refresh_playback().await;
-                    } else {
-                        self.current_index = Some(idx);
-                        self.play_tracks_now(idx).await;
-                    }
+                    self.play_tracks_now(idx).await;
                 }
             }
             View::Search => {
@@ -562,6 +1062,11 @@ impl App {
                             self.view = View::Search;
                             self.selected = 0;
                             self.start_search(text);
+                        }
+                    }
+                    Some(PromptKind::AddUrl) => {
+                        if !text.is_empty() {
+                            self.start_resolve_url(text);
                         }
                     }
                     Some(PromptKind::NewPlaylist) => {
@@ -676,18 +1181,10 @@ impl App {
                 }
             }
             KeyCode::Char('n') | KeyCode::Char('N') => {
-                if self.is_playing {
-                    let _ = self.player.next().await;
-                    self.status = "Next track".to_string();
-                    self.refresh_playback().await;
-                }
+                self.next_track().await;
             }
             KeyCode::Char('p') => {
-                if self.is_playing {
-                    let _ = self.player.prev().await;
-                    self.status = "Previous track".to_string();
-                    self.refresh_playback().await;
-                }
+                self.prev_track().await;
             }
             KeyCode::Char('+') | KeyCode::Char('=') => {
                 self.config.volume = (self.config.volume + 5).clamp(0, 130);
@@ -855,6 +1352,9 @@ impl App {
                 }
                 _ => {}
             },
+            KeyCode::Char('u') => {
+                self.open_prompt(PromptKind::AddUrl, "");
+            }
             KeyCode::Char('L') => {
                 self.start_liked();
             }
