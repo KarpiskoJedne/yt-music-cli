@@ -37,6 +37,7 @@ fn print_usage() {
     println!("  yt-music yt-create <name> create a private YouTube playlist (needs browser cookies)");
     println!("  yt-music yt-list          list your YouTube playlists");
     println!("  yt-music yt-sync <name>   create/update the YouTube playlist from a local playlist");
+    println!("  yt-music yt-signin        sign in to YouTube with OAuth (device flow)");
     println!("  yt-music --help           this help");
     println!("  yt-music --version        version\n");
     println!("ENV:");

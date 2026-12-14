@@ -135,6 +135,86 @@ async fn run_script(browser: &str, script: &str, args: &[String]) -> Result<Stri
     Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
 }
 
+pub fn oauth_signed_in() -> bool {
+    crate::config::config_dir()
+        .join("yt-auth")
+        .join("oauth.json")
+        .exists()
+}
+
+fn parse_duration(s: &str) -> Option<u64> {
+    let s = s.trim();
+    if s.is_empty() || s == "None" {
+        return None;
+    }
+    if let Ok(v) = s.parse::<u64>() {
+        return Some(v);
+    }
+    if let Ok(v) = s.parse::<f64>() {
+        return Some(v as u64);
+    }
+    let parts: Vec<&str> = s.split(':').collect();
+    if parts.len() == 2 {
+        let m: u64 = parts[0].parse().ok()?;
+        let sec: u64 = parts[1].parse().ok()?;
+        return Some(m * 60 + sec);
+    }
+    if parts.len() == 3 {
+        let h: u64 = parts[0].parse().ok()?;
+        let m: u64 = parts[1].parse().ok()?;
+        let sec: u64 = parts[2].parse().ok()?;
+        return Some(h * 3600 + m * 60 + sec);
+    }
+    None
+}
+
+fn parse_api_tracks(out: &str) -> Vec<Track> {
+    let mut v = Vec::new();
+    for line in out.lines() {
+        let f: Vec<&str> = line.split('\t').collect();
+        if f.len() < 2 {
+            continue;
+        }
+        let id = f[0].trim().to_string();
+        let title = f[1].trim().to_string();
+        if id.is_empty() || title.is_empty() {
+            continue;
+        }
+        let artist = f.get(2).map(|x| x.trim().to_string()).unwrap_or_default();
+        let dur = f.get(3).and_then(|x| parse_duration(x));
+        v.push(Track::new(
+            id.clone(),
+            title,
+            artist,
+            dur,
+            format!("https://www.youtube.com/watch?v={id}"),
+        ));
+    }
+    v
+}
+
+pub async fn search_songs(browser: &str, query: &str, limit: usize) -> Result<Vec<Track>> {
+    check_available().await?;
+    let out = run_script(
+        browser,
+        "import sys, ytmusicapi\nyt = ytmusicapi.YTMusic(auth=sys.argv[1])\nres = yt.search_songs(sys.argv[2], limit=int(sys.argv[3]))\nfor t in res:\n    print(f\"{t['videoId']}\t{t['title']}\t{', '.join(a.get('name', '') for a in t.get('artists', []))}\t{t.get('duration')}\")",
+        &[query.to_string(), limit.to_string()],
+    )
+    .await?;
+    Ok(parse_api_tracks(&out))
+}
+
+pub async fn liked_songs(browser: &str) -> Result<Vec<Track>> {
+    check_available().await?;
+    let out = run_script(
+        browser,
+        "import sys, ytmusicapi\nyt = ytmusicapi.YTMusic(auth=sys.argv[1])\nres = yt.get_liked_songs(limit=500)\nfor t in res.get('tracks', []):\n    print(f\"{t['videoId']}\t{t['title']}\t{', '.join(a.get('name', '') for a in t.get('artists', []))}\t{t.get('duration')}\")",
+        &[],
+    )
+    .await?;
+    Ok(parse_api_tracks(&out))
+}
+
 pub async fn create_playlist(browser: &str, title: &str) -> Result<String> {
     let out = run_script(
         browser,
@@ -258,5 +338,23 @@ pub async fn sign_in_oauth_stream(tx: tokio::sync::mpsc::Sender<String>) -> Resu
         Ok(())
     } else {
         bail!("OAuth sign-in did not complete (the browser approval may have timed out or been cancelled)")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_api_tracks_and_durations() {
+        let out = "abc123\tSong One\tArtist A, Artist B\t213\ndef456\tSecond\t\t3:33\nbadline";
+        let tracks = parse_api_tracks(out);
+        assert_eq!(tracks.len(), 2);
+        assert_eq!(tracks[0].duration, Some(213));
+        assert_eq!(tracks[0].uploader, "Artist A, Artist B");
+        assert_eq!(tracks[1].duration, Some(213));
+        assert_eq!(tracks[1].url, "https://www.youtube.com/watch?v=def456");
+        assert_eq!(parse_duration("1:02:03"), Some(3723));
+        assert_eq!(parse_duration("None"), None);
     }
 }

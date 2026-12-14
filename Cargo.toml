@@ -1,6 +1,6 @@
 [package]
 name = "yt-music"
-version = "0.4.0"
+version = "0.4.1"
 edition = "2021"
 description = "Lightweight YouTube Music player — modern GUI (egui) + terminal TUI, mpv + yt-dlp"
 license = "MIT"

@@ -42,6 +42,15 @@ fn base_args(browser: Option<&str>) -> Vec<String> {
 }
 
 pub async fn search(query: &str, browser: Option<&str>, limit: usize) -> Result<Vec<Track>> {
+    if crate::youtube::oauth_signed_in() {
+        if let Ok(tracks) =
+            crate::youtube::search_songs(browser.unwrap_or(""), query, limit).await
+        {
+            if !tracks.is_empty() {
+                return Ok(tracks);
+            }
+        }
+    }
     let mut args = base_args(browser);
     args.push(format!("ytsearch{limit}:{query}"));
     run_ytdlp(&args).await
@@ -54,6 +63,11 @@ pub async fn load_playlist(url: &str, browser: Option<&str>) -> Result<Vec<Track
 }
 
 pub async fn load_liked(browser: Option<&str>) -> Result<Vec<Track>> {
+    if crate::youtube::oauth_signed_in() {
+        if let Ok(tracks) = crate::youtube::liked_songs(browser.unwrap_or("")).await {
+            return Ok(tracks);
+        }
+    }
     load_playlist("https://www.youtube.com/playlist?list=LL", browser).await
 }
 

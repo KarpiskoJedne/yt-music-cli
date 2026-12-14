@@ -109,6 +109,7 @@ pub struct App {
     yt_busy: bool,
     yt_list_rx: Option<oneshot::Receiver<Result<Vec<(String, String)>, String>>>,
     yt_log_rx: Option<mpsc::Receiver<String>>,
+    pub yt_log_text: String,
     yt_list_busy: bool,
     pub youtube_playlists: Vec<(String, String)>,
     pub youtube_list_fresh: bool,
@@ -173,6 +174,7 @@ impl App {
             yt_busy: false,
             yt_list_rx: None,
             yt_log_rx: None,
+            yt_log_text: String::new(),
             yt_list_busy: false,
             youtube_playlists: Vec::new(),
             youtube_list_fresh: false,
@@ -743,6 +745,18 @@ impl App {
         );
     }
 
+    pub fn yt_signed_in(&self) -> bool {
+        crate::youtube::oauth_signed_in()
+    }
+
+    pub fn yt_sign_out(&mut self) {
+        let dir = crate::config::config_dir().join("yt-auth");
+        for name in ["oauth.json", "cookies.txt", "auth.json"] {
+            let _ = std::fs::remove_file(dir.join(name));
+        }
+        self.status = "Signed out of YouTube".to_string();
+    }
+
     pub fn yt_sign_in(&mut self) {
         if self.yt_busy || self.yt_list_busy {
             self.status = "YouTube task already running\u{2026}".to_string();
@@ -785,6 +799,7 @@ impl App {
         }
         let mut finished: Option<String> = None;
         for line in &lines {
+            self.yt_log_text = line.clone();
             if line == "OAUTH_DONE" {
                 finished = Some("Signed in to YouTube \u{2014} playlist creation/sync enabled.".to_string());
             } else if let Some(rest) = line.strip_prefix("OAUTH_ERR") {

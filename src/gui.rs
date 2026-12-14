@@ -206,6 +206,7 @@ pub struct GuiApp {
     hero_rect: Option<egui::Rect>,
     show_yt_create: bool,
     show_yt_chooser: bool,
+    show_yt_signin: bool,
     yt_create_text: String,
     tex_cache: HashMap<String, egui::TextureHandle>,
     note_tex: egui::TextureHandle,
@@ -264,6 +265,7 @@ impl GuiApp {
             hero_rect: None,
             show_yt_create: false,
             show_yt_chooser: false,
+            show_yt_signin: false,
             yt_create_text: String::new(),
             tex_cache: HashMap::new(),
             note_tex,
@@ -545,6 +547,7 @@ impl GuiApp {
                     .inner_margin(egui::Margin::symmetric(14.0, 16.0)),
             )
             .show(ctx, |ui| {
+                egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
                 ui.label(RichText::new("LIBRARY").color(TEXT_DIM).size(11.0).strong());
                 ui.add_space(8.0);
                 let nav: [(View, &str, &str, &str); 5] = [
@@ -717,7 +720,26 @@ impl GuiApp {
                 if self.icon_text_button(ui, "list", SVG_LIST, TEXT, "Your playlists", PANEL_LIGHT, TEXT) {
                     self.with_rt(|app| app.yt_list_playlists());
                 }
-                if self.icon_text_button(ui, "check", SVG_CHECK, GREEN, "Sign in to YouTube", PANEL_LIGHT, TEXT) {
+                if self.app.yt_signed_in() {
+                    ui.horizontal(|ui| {
+                        let (rect, _) =
+                            ui.allocate_exact_size(egui::vec2(10.0, 10.0), egui::Sense::hover());
+                        ui.painter().circle_filled(rect.center(), 5.0, GREEN);
+                        ui.label(RichText::new("Zalogowany (OAuth)").color(TEXT).size(13.5));
+                    });
+                    if ghost_button(ui, RichText::new("Wyloguj").size(13.0)).clicked() {
+                        self.app.yt_sign_out();
+                    }
+                } else if self.icon_text_button(
+                    ui,
+                    "check",
+                    SVG_CHECK,
+                    GREEN,
+                    "Zaloguj się do YouTube",
+                    PANEL_LIGHT,
+                    TEXT,
+                ) {
+                    self.show_yt_signin = true;
                     self.with_rt(|app| app.yt_sign_in());
                 }
                 ui.with_layout(Layout::bottom_up(Align::LEFT), |ui| {
@@ -726,6 +748,7 @@ impl GuiApp {
                             .color(TEXT_DIM)
                             .size(11.0),
                     );
+                });
                 });
             });
     }
@@ -924,11 +947,13 @@ impl GuiApp {
                         );
                     }
                 }
+                let text_w = (ui.available_width() * 0.55).max(260.0);
+                ui.set_max_width(text_w);
                 ui.vertical(|ui| {
                     ui.label(RichText::new("Your music, without the browser").size(28.0).strong().color(Color32::WHITE));
                     ui.add_space(4.0);
                     ui.label(
-                        RichText::new("Search millions of songs, build your queue, save favorites and playlists — all locally, all lightweight.")
+                        RichText::new("Search millions of songs, build your queue, save favorites and playlists — locally and lightweight.")
                             .color(Color32::from_rgb(230, 220, 228))
                             .size(13.5),
                     );
@@ -948,7 +973,7 @@ impl GuiApp {
                         }
                     });
                     ui.add_space(16.0);
-                    ui.horizontal(|ui| {
+                    ui.horizontal_wrapped(|ui| {
                         for chip in ["Zero-GPU audio", "Synced lyrics", "Local playlists", "No account needed"] {
                             egui::Frame::none()
                                 .fill(Color32::from_rgba_unmultiplied(255, 255, 255, 18))
@@ -1275,51 +1300,9 @@ impl GuiApp {
                     });
 
                     let avail = ui.available_width();
-                    let spacer = ((avail - 600.0) / 2.0).max(8.0);
+                    let spacer = ((avail - 380.0) / 2.0).max(8.0);
                     ui.add_space(spacer);
 
-                    let shuffle_on = self.app.config.shuffle;
-                    if self.icon_text_button(
-                        ui,
-                        "shuffle",
-                        SVG_SHUFFLE,
-                        if shuffle_on { GREEN } else { TEXT_DIM },
-                        "Shuffle",
-                        PANEL_LIGHT,
-                        TEXT,
-                    ) {
-                        self.app.config.shuffle = !self.app.config.shuffle;
-                        let _ = self.app.config.save();
-                        if self.app.is_playing {
-                            if let Some(cur_idx) = self.app.current_index {
-                                if let Some(cur) = self.app.queue.get(cur_idx).cloned() {
-                                    let mut rest: Vec<Track> = self
-                                        .app
-                                        .queue
-                                        .iter()
-                                        .enumerate()
-                                        .filter(|(i, _)| *i != cur_idx)
-                                        .map(|(_, t)| t.clone())
-                                        .collect();
-                                    if self.app.config.shuffle {
-                                        shuffle_vec(&mut rest);
-                                    }
-                                    let mut q = vec![cur];
-                                    q.extend(rest);
-                                    self.app.queue = q;
-                                    self.app.current_index = Some(0);
-                                    let h = self.handle.clone();
-                                    h.block_on(self.app.play_tracks_now(0));
-                                }
-                            }
-                        } else {
-                            self.app.status = if self.app.config.shuffle {
-                                "Shuffle ON".into()
-                            } else {
-                                "Shuffle OFF".into()
-                            };
-                        }
-                    }
                     if self.icon_button(ui, "prev", SVG_PREV, TEXT, PANEL_LIGHT, 16.0, 10.0)
                         && self.app.is_playing
                     {
@@ -1348,41 +1331,7 @@ impl GuiApp {
                         let h = self.handle.clone();
                         h.block_on(self.app.next_track());
                     }
-                    let repeat_label = format!("Repeat: {}", self.app.config.repeat);
-                    if self.icon_text_button(
-                        ui,
-                        "repeat",
-                        SVG_REPEAT,
-                        TEXT,
-                        &repeat_label,
-                        PANEL_LIGHT,
-                        TEXT,
-                    ) {
-                        self.app.config.repeat = match self.app.config.repeat.as_str() {
-                            "off" => "all".to_string(),
-                            "all" => "one".to_string(),
-                            _ => "off".to_string(),
-                        };
-                        let _ = self.app.config.save();
-                        let p = self.app.player.clone();
-                        let r = self.app.config.repeat.clone();
-                        self.spawn_cmd(async move { p.set_repeat(&r).await });
-                        self.app.status = format!("Repeat: {}", self.app.config.repeat);
-                    }
-
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        let lyrics_on = self.app.show_lyrics;
-                        if self.icon_text_button(
-                            ui,
-                            "mic",
-                            SVG_MIC,
-                            if lyrics_on { Color32::WHITE } else { TEXT_DIM },
-                            "Lyrics",
-                            if lyrics_on { ACCENT } else { PANEL_LIGHT },
-                            if lyrics_on { Color32::WHITE } else { TEXT },
-                        ) {
-                            self.toggle_lyrics();
-                        }
                         ui.add_space(10.0);
                         ui.label(
                             RichText::new(format!("{}", self.app.config.volume))
@@ -1451,6 +1400,82 @@ impl GuiApp {
                         .truncate(),
                     );
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let shuffle_on = self.app.config.shuffle;
+                    if self.icon_text_button(
+                        ui,
+                        "shuffle",
+                        SVG_SHUFFLE,
+                        if shuffle_on { GREEN } else { TEXT_DIM },
+                        "Shuffle",
+                        PANEL_LIGHT,
+                        TEXT,
+                    ) {
+                        self.app.config.shuffle = !self.app.config.shuffle;
+                        let _ = self.app.config.save();
+                        if self.app.is_playing {
+                            if let Some(cur_idx) = self.app.current_index {
+                                if let Some(cur) = self.app.queue.get(cur_idx).cloned() {
+                                    let mut rest: Vec<Track> = self
+                                        .app
+                                        .queue
+                                        .iter()
+                                        .enumerate()
+                                        .filter(|(i, _)| *i != cur_idx)
+                                        .map(|(_, t)| t.clone())
+                                        .collect();
+                                    if self.app.config.shuffle {
+                                        shuffle_vec(&mut rest);
+                                    }
+                                    let mut q = vec![cur];
+                                    q.extend(rest);
+                                    self.app.queue = q;
+                                    self.app.current_index = Some(0);
+                                    let h = self.handle.clone();
+                                    h.block_on(self.app.play_tracks_now(0));
+                                }
+                            }
+                        } else {
+                            self.app.status = if self.app.config.shuffle {
+                                "Shuffle ON".into()
+                            } else {
+                                "Shuffle OFF".into()
+                            };
+                        }
+                    }
+                    let repeat_label = format!("Repeat: {}", self.app.config.repeat);
+                    if self.icon_text_button(
+                        ui,
+                        "repeat",
+                        SVG_REPEAT,
+                        TEXT,
+                        &repeat_label,
+                        PANEL_LIGHT,
+                        TEXT,
+                    ) {
+                        self.app.config.repeat = match self.app.config.repeat.as_str() {
+                            "off" => "all".to_string(),
+                            "all" => "one".to_string(),
+                            _ => "off".to_string(),
+                        };
+                        let _ = self.app.config.save();
+                        let p = self.app.player.clone();
+                        let r = self.app.config.repeat.clone();
+                        self.spawn_cmd(async move { p.set_repeat(&r).await });
+                        self.app.status = format!("Repeat: {}", self.app.config.repeat);
+                    }
+
+                        let lyrics_on = self.app.show_lyrics;
+                        if self.icon_text_button(
+                            ui,
+                            "mic",
+                            SVG_MIC,
+                            if lyrics_on { Color32::WHITE } else { TEXT_DIM },
+                            "Lyrics",
+                            if lyrics_on { ACCENT } else { PANEL_LIGHT },
+                            if lyrics_on { Color32::WHITE } else { TEXT },
+                        ) {
+                            self.toggle_lyrics();
+                        }
                         if let Some(ci) = self.app.current_index {
                             ui.label(
                                 RichText::new(format!(
@@ -1621,6 +1646,38 @@ impl GuiApp {
                     ui.add_space(6.0);
                     if ghost_button(ui, RichText::new("Refresh detected browsers")).clicked() {
                         self.detected_browsers = detect_browsers();
+                    }
+                    ui.add_space(10.0);
+                    ui.separator();
+                    ui.add_space(8.0);
+                    ui.heading(RichText::new("Konto YouTube").size(18.0).strong().color(TEXT));
+                    if self.app.yt_signed_in() {
+                        ui.label(
+                            RichText::new("\u{2713} Zalogowany przez OAuth \u{2014} tworzenie playlist i synchronizacja działają.")
+                                .color(GREEN)
+                                .size(13.0),
+                        );
+                        if ghost_button(ui, RichText::new("Wyloguj").size(13.0)).clicked() {
+                            self.app.yt_sign_out();
+                        }
+                    } else {
+                        ui.label(
+                            RichText::new("Wylogowany. Zaloguj się, aby tworzyć playlisty i synchronizować z YouTube przez oficjalne API (InnerTube).")
+                                .color(TEXT_DIM)
+                                .size(13.0),
+                        );
+                        if self.icon_text_button(
+                            ui,
+                            "check",
+                            SVG_CHECK,
+                            GREEN,
+                            "Zaloguj się do YouTube",
+                            PANEL_LIGHT,
+                            TEXT,
+                        ) {
+                            self.show_yt_signin = true;
+                            self.with_rt(|app| app.yt_sign_in());
+                        }
                     }
                     ui.add_space(10.0);
                     ui.separator();
@@ -1807,6 +1864,50 @@ impl GuiApp {
                 });
             if !open {
                 self.show_yt_chooser = false;
+            }
+        }
+
+        if self.show_yt_signin {
+            let mut open = self.show_yt_signin;
+            egui::Window::new("Logowanie do YouTube")
+                .open(&mut open)
+                .resizable(false)
+                .show(ctx, |ui| {
+                    ui.label("Otworzyła się przeglądarka z logowaniem do konta Google.");
+                    ui.label("Wpisz widoczny tam kod weryfikacyjny, aby dokończyć logowanie.");
+                    ui.add_space(10.0);
+                    let log = self.app.yt_log_text.clone();
+                    if self.app.yt_signed_in() {
+                        ui.label(
+                            RichText::new("\u{2713} Zalogowano pomyślnie \u{2014} możesz zamknąć to okno.")
+                                .color(GREEN)
+                                .strong(),
+                        );
+                    } else if !log.is_empty() {
+                        ui.label(
+                            RichText::new(&log)
+                                .font(egui::FontId::monospace(13.0))
+                                .color(TEXT),
+                        );
+                        ui.add_space(8.0);
+                        if ghost_button(
+                            ui,
+                            RichText::new("Otwórz stronę logowania").size(13.0),
+                        )
+                        .clicked()
+                        {
+                            ui.ctx()
+                                .open_url(egui::OpenUrl::new_tab("https://www.google.com/device"));
+                        }
+                    } else {
+                        ui.horizontal(|ui| {
+                            ui.spinner();
+                            ui.label("Czekam na instrukcje logowania\u{2026}");
+                        });
+                    }
+                });
+            if !open {
+                self.show_yt_signin = false;
             }
         }
 
