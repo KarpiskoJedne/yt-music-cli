@@ -162,12 +162,12 @@ async fn cli_play(query: &str) -> Result<()> {
     let mut path_opt = None;
     while let Some(ev) = rx.recv().await {
         match ev {
-            music::DownloadEvent::Progress(p) => eprint!("\rDownloaded {p}%   "),
-            music::DownloadEvent::Done(Ok(path)) => {
+            music::DownloadEvent::Progress { pct, .. } => eprint!("\rDownloaded {pct}%   "),
+            music::DownloadEvent::Done { result: Ok(path), .. } => {
                 path_opt = Some(path);
                 break;
             }
-            music::DownloadEvent::Done(Err(e)) => anyhow::bail!("{e}"),
+            music::DownloadEvent::Done { result: Err(e), .. } => anyhow::bail!("{e}"),
         }
     }
     let _ = handle.await;

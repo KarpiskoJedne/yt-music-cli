@@ -102,7 +102,9 @@ pub struct App {
     last_poll: Instant,
     cache_dir: PathBuf,
     download_rx: Option<mpsc::Receiver<DownloadEvent>>,
-    downloading: bool,
+    dl_current_stem: Option<String>,
+    dl_queue: std::collections::VecDeque<Track>,
+    want_stem: Option<String>,
     last_pct: i16,
     resolve_rx: Option<oneshot::Receiver<Result<Vec<Track>, String>>>,
     yt_rx: Option<oneshot::Receiver<Result<String, String>>>,
@@ -167,7 +169,9 @@ impl App {
             last_poll: Instant::now(),
             cache_dir: crate::config::cache_dir(),
             download_rx: None,
-            downloading: false,
+            dl_current_stem: None,
+            dl_queue: std::collections::VecDeque::new(),
+            want_stem: None,
             last_pct: -1,
             resolve_rx: None,
             yt_rx: None,
@@ -435,42 +439,109 @@ impl App {
                 }
             }
         }
-        let mut done: Option<Result<PathBuf, String>> = None;
+        let mut done_events: Vec<(String, Result<PathBuf, String>)> = Vec::new();
         for ev in events {
             match ev {
-                DownloadEvent::Progress(p) => {
-                    if p as i16 != self.last_pct {
-                        self.last_pct = p as i16;
+                DownloadEvent::Progress { stem, pct } => {
+                    if self.want_stem.as_deref() == Some(stem.as_str()) {
+                        self.last_pct = pct as i16;
                         if let Some(t) = self.current_track() {
-                            self.status =
-                                format!("Downloading {} ({}%) — {}", t.title, p, t.uploader);
+                            self.status = format!(
+                                "Downloading {} ({}%) \u{2014} {}",
+                                t.title, pct, t.uploader
+                            );
                         }
                     }
                 }
-                DownloadEvent::Done(r) => done = Some(r),
+                DownloadEvent::Done { stem, result } => done_events.push((stem, result)),
             }
         }
-        if done.is_some() || closed {
+        if closed {
             self.download_rx = None;
+            self.dl_current_stem = None;
+            if self.want_stem.is_some() {
+                let was_want = self.want_stem.take();
+                let _ = was_want;
+                self.status = "Download interrupted".to_string();
+            }
         }
-        if let Some(res) = done {
-            self.downloading = false;
-            self.last_pct = -1;
-            match res {
+        for (stem, result) in done_events {
+            if self.dl_current_stem.as_deref() == Some(stem.as_str()) {
+                self.dl_current_stem = None;
+                self.download_rx = None;
+            }
+            match result {
                 Ok(path) => {
-                    if let Some(t) = self.current_track() {
-                        self.play_file_now(&t, &path).await;
+                    if self.want_stem.as_deref() == Some(stem.as_str()) {
+                        if let Some(t) = self.current_track() {
+                            self.play_file_now(&t, &path).await;
+                        }
                     }
                 }
                 Err(e) => {
-                    self.is_playing = false;
-                    self.status = format!("{e} — check connection / browser cookies in Settings");
+                    if self.want_stem.as_deref() == Some(stem.as_str()) {
+                        self.want_stem = None;
+                        self.is_playing = false;
+                        self.status =
+                            format!("{e} \u{2014} check connection / browser cookies in Settings");
+                    }
                 }
             }
-        } else if closed && self.downloading {
-            self.downloading = false;
-            self.last_pct = -1;
         }
+        self.pump_downloads().await;
+    }
+
+    async fn pump_downloads(&mut self) {
+        while self.dl_current_stem.is_none() {
+            let Some(track) = self.dl_queue.pop_front() else {
+                break;
+            };
+            let stem = music::cache_stem(&track);
+            if let Some(path) = music::cached_file(&self.cache_dir, &track) {
+                if self.want_stem.as_deref() == Some(stem.as_str()) {
+                    if let Some(cur) = self.current_track() {
+                        if cur.same_as(&track) {
+                            self.play_file_now(&cur, &path).await;
+                        }
+                    }
+                }
+                continue;
+            }
+            let (tx, rx) = mpsc::channel(64);
+            let cache = self.cache_dir.clone();
+            let browser = self.config.browser.clone();
+            let t2 = track.clone();
+            tokio::spawn(async move {
+                music::download_track(&t2, &cache, browser.as_deref(), tx).await;
+            });
+            self.download_rx = Some(rx);
+            self.dl_current_stem = Some(stem);
+        }
+    }
+
+    fn enqueue_prefetch(&mut self) {
+        if let Some(ci) = self.current_index {
+            let end = (ci + 3).min(self.queue.len());
+            for idx in (ci + 1)..end {
+                let t = self.queue[idx].clone();
+                let stem = music::cache_stem(&t);
+                if music::cached_file(&self.cache_dir, &t).is_none()
+                    && self.dl_current_stem.as_deref() != Some(stem.as_str())
+                    && !self.dl_queue.iter().any(|q| q.same_as(&t))
+                {
+                    self.dl_queue.push_back(t);
+                }
+            }
+        }
+    }
+
+    pub fn download_progress(&self) -> Option<(String, u8)> {
+        let want = self.want_stem.as_ref()?;
+        let t = self.current_track()?;
+        if music::cache_stem(&t) != *want {
+            return None;
+        }
+        Some((t.title.clone(), self.last_pct.max(0) as u8))
     }
 
     fn poll_resolve(&mut self) {
@@ -873,7 +944,7 @@ impl App {
 
     pub async fn refresh_playback(&mut self) {
         if !self.player.is_running().await {
-            if self.is_playing && !self.downloading {
+            if self.is_playing && self.want_stem.is_none() {
                 self.is_playing = false;
                 let early = matches!(&self.playback, Some(pb) if pb.duration_secs > 0.0 && pb.pos_secs < pb.duration_secs * 0.9);
                 self.playback = None;
@@ -952,13 +1023,14 @@ impl App {
             .await
         {
             Ok(()) => {
+                self.want_stem = None;
                 self.is_playing = true;
-                self.downloading = false;
                 self.playback = None;
                 self.last_poll = Instant::now();
                 self.status = format!("Playing: {} — {}", track.title, track.uploader);
                 self.library.push_history(track);
                 self.save_lib();
+                self.enqueue_prefetch();
                 if self.show_lyrics {
                     self.ensure_lyrics(track);
                 }
@@ -976,22 +1048,20 @@ impl App {
         };
         self.current_index = Some(start);
         self.last_pct = -1;
+        let stem = music::cache_stem(&track);
+        self.want_stem = Some(stem);
         if let Some(path) = music::cached_file(&self.cache_dir, &track) {
             self.play_file_now(&track, &path).await;
             return;
         }
-        let (tx, rx) = mpsc::channel(32);
-        let cache = self.cache_dir.clone();
-        let browser = self.config.browser.clone();
-        let track2 = track.clone();
-        tokio::spawn(async move {
-            music::download_track(&track2, &cache, browser.as_deref(), tx).await;
-        });
-        self.download_rx = Some(rx);
-        self.downloading = true;
+        // Switch immediately: stop current playback while the new track downloads.
+        let _ = self.player.stop().await;
         self.is_playing = false;
         self.playback = None;
-        self.status = format!("Downloading: {} — {}", track.title, track.uploader);
+        self.status = format!("Downloading: {} \u{2014} {}", track.title, track.uploader);
+        self.dl_queue.retain(|t| !t.same_as(&track));
+        self.dl_queue.push_front(track);
+        self.pump_downloads().await;
     }
 
     pub async fn play_selected(&mut self) {

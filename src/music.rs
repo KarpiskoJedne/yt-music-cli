@@ -302,11 +302,14 @@ pub fn current_lrc_line(lines: &[(f64, String)], pos_secs: f64) -> Option<usize>
 
 #[derive(Debug, Clone)]
 pub enum DownloadEvent {
-    Progress(u8),
-    Done(std::result::Result<std::path::PathBuf, String>),
+    Progress { stem: String, pct: u8 },
+    Done {
+        stem: String,
+        result: std::result::Result<std::path::PathBuf, String>,
+    },
 }
 
-fn cache_stem(track: &Track) -> String {
+pub fn cache_stem(track: &Track) -> String {
     if !track.id.is_empty() {
         return sanitize_id(&track.id);
     }
@@ -370,8 +373,14 @@ pub async fn download_track(
     tx: tokio::sync::mpsc::Sender<DownloadEvent>,
 ) {
     use tokio::io::{AsyncBufReadExt, BufReader};
+    let stem = cache_stem(track);
     if let Some(f) = cached_file(cache_dir, track) {
-        let _ = tx.send(DownloadEvent::Done(Ok(f))).await;
+        let _ = tx
+            .send(DownloadEvent::Done {
+                stem,
+                result: Ok(f),
+            })
+            .await;
         return;
     }
     let _ = tokio::fs::create_dir_all(cache_dir).await;
@@ -401,9 +410,10 @@ pub async fn download_track(
         Ok(c) => c,
         Err(e) => {
             let _ = tx
-                .send(DownloadEvent::Done(Err(format!(
-                    "Failed to run yt-dlp: {e}"
-                ))))
+                .send(DownloadEvent::Done {
+                    stem: stem.clone(),
+                    result: Err(format!("Failed to run yt-dlp: {e}")),
+                })
                 .await;
             return;
         }
@@ -422,7 +432,14 @@ pub async fn download_track(
                 let p = pct.clamp(0.0, 100.0) as u8;
                 if p as i16 != last_pct {
                     last_pct = p as i16;
-                    if tx.send(DownloadEvent::Progress(p)).await.is_err() {
+                    if tx
+                        .send(DownloadEvent::Progress {
+                            stem: stem.clone(),
+                            pct: p,
+                        })
+                        .await
+                        .is_err()
+                    {
                         break;
                     }
                 }
@@ -436,23 +453,32 @@ pub async fn download_track(
     match child.wait().await {
         Ok(status) if status.success() => {
             if let Some(f) = cached_file(cache_dir, track) {
-                let _ = tx.send(DownloadEvent::Done(Ok(f))).await;
+                let _ = tx
+                    .send(DownloadEvent::Done {
+                        stem: stem.clone(),
+                        result: Ok(f),
+                    })
+                    .await;
             } else {
                 let _ = tx
-                    .send(DownloadEvent::Done(Err(
-                        "yt-dlp finished but audio file not found".to_string(),
-                    )))
+                    .send(DownloadEvent::Done {
+                        stem: stem.clone(),
+                        result: Err("yt-dlp finished but audio file not found".to_string()),
+                    })
                     .await;
             }
         }
         _ => {
             let msg = tail.join(" ");
             let _ = tx
-                .send(DownloadEvent::Done(Err(if msg.is_empty() {
-                    "Download failed".to_string()
-                } else {
-                    format!("Download failed: {msg}")
-                })))
+                .send(DownloadEvent::Done {
+                    stem,
+                    result: Err(if msg.is_empty() {
+                        "Download failed".to_string()
+                    } else {
+                        format!("Download failed: {msg}")
+                    }),
+                })
                 .await;
         }
     }

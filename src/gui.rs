@@ -693,27 +693,6 @@ impl GuiApp {
                 ui.add_space(16.0);
                 ui.separator();
                 ui.add_space(8.0);
-                ui.label(RichText::new("COOKIES").color(TEXT_DIM).size(11.0).strong());
-                ui.add_space(4.0);
-                let browser_label = match &self.app.config.browser {
-                    None => "public only".to_string(),
-                    Some(spec) => match spec.strip_prefix("chromium:") {
-                        Some(path) => {
-                            let profile = path.rsplit('/').next().unwrap_or("profile");
-                            if path.contains("net.imput.helium") {
-                                format!("Helium \u{00B7} {profile}")
-                            } else {
-                                format!("Chromium \u{00B7} {profile}")
-                            }
-                        }
-                        None => spec.clone(),
-                    },
-                };
-                ui.label(RichText::new(browser_label).size(13.0).color(TEXT_DIM));
-                ui.add_space(4.0);
-                if self.icon_text_button(ui, "settings", SVG_SETTINGS, TEXT, "Settings", PANEL_LIGHT, TEXT) {
-                    self.show_settings = true;
-                }
                 ui.add_space(14.0);
                 ui.label(RichText::new("YOUTUBE").color(TEXT_DIM).size(11.0).strong());
                 ui.add_space(4.0);
@@ -742,7 +721,29 @@ impl GuiApp {
                     self.show_yt_signin = true;
                     self.with_rt(|app| app.yt_sign_in());
                 }
-                ui.with_layout(Layout::bottom_up(Align::LEFT), |ui| {
+                                ui.add_space(14.0);
+                ui.label(RichText::new("COOKIES").color(TEXT_DIM).size(11.0).strong());
+                ui.add_space(4.0);
+                let browser_label = match &self.app.config.browser {
+                    None => "public only".to_string(),
+                    Some(spec) => match spec.strip_prefix("chromium:") {
+                        Some(path) => {
+                            let profile = path.rsplit('/').next().unwrap_or("profile");
+                            if path.contains("net.imput.helium") {
+                                format!("Helium \u{00B7} {profile}")
+                            } else {
+                                format!("Chromium \u{00B7} {profile}")
+                            }
+                        }
+                        None => spec.clone(),
+                    },
+                };
+                ui.label(RichText::new(browser_label).size(13.0).color(TEXT_DIM));
+                ui.add_space(4.0);
+                if self.icon_text_button(ui, "settings", SVG_SETTINGS, TEXT, "Settings", PANEL_LIGHT, TEXT) {
+                    self.show_settings = true;
+                }
+ui.with_layout(Layout::bottom_up(Align::LEFT), |ui| {
                     ui.label(
                         RichText::new(format!("yt-music v{}", env!("CARGO_PKG_VERSION")))
                             .color(TEXT_DIM)
@@ -974,7 +975,7 @@ impl GuiApp {
                     });
                     ui.add_space(16.0);
                     ui.horizontal_wrapped(|ui| {
-                        for chip in ["Zero-GPU audio", "Synced lyrics", "Local playlists", "No account needed"] {
+                        for chip in ["Zero-GPU audio", "Synced lyrics", "Local playlists"] {
                             egui::Frame::none()
                                 .fill(Color32::from_rgba_unmultiplied(255, 255, 255, 18))
                                 .rounding(egui::Rounding::same(999.0))
@@ -1355,39 +1356,58 @@ impl GuiApp {
 
                 ui.add_space(6.0);
 
-                // Row 2: progress
-                let (pos, dur) = match (&playback, &current) {
-                    (Some(pb), _) if pb.duration_secs > 0.0 => (pb.pos_secs, pb.duration_secs),
-                    (_, Some(t)) => (0.0, t.duration.unwrap_or(0) as f64),
-                    _ => (0.0, 0.0),
-                };
-                ui.horizontal(|ui| {
-                    ui.label(
-                        RichText::new(fmt_clock(pos))
-                            .color(TEXT_DIM)
-                            .font(FontId::monospace(12.0)),
-                    );
-                    if dur > 0.0 {
-                        let mut val = self.seek_drag.unwrap_or(pos);
-                        let resp = ui.add(Slider::new(&mut val, 0.0..=dur).show_value(false));
-                        if resp.drag_started() || resp.dragged() {
-                            self.seek_drag = Some(val);
-                        }
-                        if resp.drag_stopped() {
-                            let delta = (val - pos).round() as i32;
-                            self.seek_drag = None;
-                            if delta != 0 && self.app.is_playing {
-                                let p = self.app.player.clone();
-                                self.spawn_cmd(async move { p.seek(delta).await });
+                // Row 2: progress (or download progress while fetching)
+                if let Some((dl_title, dl_pct)) = self.app.download_progress() {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label(
+                            RichText::new(format!("Pobieranie: {dl_title}"))
+                                .color(TEXT)
+                                .size(13.0),
+                        );
+                        ui.add(
+                            egui::ProgressBar::new(dl_pct as f32 / 100.0)
+                                .desired_width(240.0)
+                                .text(format!("{dl_pct}%")),
+                        );
+                    });
+                } else {
+                    let (pos, dur) = match (&playback, &current) {
+                        (Some(pb), _) if pb.duration_secs > 0.0 => (pb.pos_secs, pb.duration_secs),
+                        (_, Some(t)) => (0.0, t.duration.unwrap_or(0) as f64),
+                        _ => (0.0, 0.0),
+                    };
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new(fmt_clock(pos))
+                                .color(TEXT_DIM)
+                                .font(FontId::monospace(12.0)),
+                        );
+                        if dur > 0.0 {
+                            let mut val = self.seek_drag.unwrap_or(pos);
+                            let resp = ui.add(Slider::new(&mut val, 0.0..=dur).show_value(false));
+                            if resp.drag_started() || resp.dragged() {
+                                self.seek_drag = Some(val);
                             }
+                            if resp.drag_stopped() {
+                                let delta = (val - pos).round() as i32;
+                                self.seek_drag = None;
+                                if delta != 0 && self.app.is_playing {
+                                    let p = self.app.player.clone();
+                                    self.spawn_cmd(async move { p.seek(delta).await });
+                                }
+                            }
+                        } else {
+                            let mut zero = 0.0f64;
+                            ui.add(Slider::new(&mut zero, 0.0..=1.0).show_value(false));
                         }
-                    }
-                    ui.label(
-                        RichText::new(fmt_clock(dur))
-                            .color(TEXT_DIM)
-                            .font(FontId::monospace(12.0)),
-                    );
-                });
+                        ui.label(
+                            RichText::new(fmt_clock(dur))
+                                .color(TEXT_DIM)
+                                .font(FontId::monospace(12.0)),
+                        );
+                    });
+                }
 
                 // Row 3: status + queue position
                 ui.horizontal(|ui| {
